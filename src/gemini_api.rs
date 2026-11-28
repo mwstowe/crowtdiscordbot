@@ -65,6 +65,13 @@ fn preference_order(len: usize) -> Vec<usize> {
         .collect()
 }
 
+/// Did Gemini reject the request as invalid (HTTP 400)? That is how it
+/// reports media it can't process, so a request carrying optional context
+/// media is worth retrying without it.
+fn is_bad_request(e: &anyhow::Error) -> bool {
+    e.to_string().starts_with("Gemini API returned 400 ")
+}
+
 impl GeminiClient {
     pub fn new(config: GeminiConfig) -> Self {
         // Default endpoint for Gemini API
@@ -522,9 +529,22 @@ impl GeminiClient {
                 "Auto-upgrading to multimodal: found {} media items in context",
                 context_media.len()
             );
-            return self
+            return match self
                 .generate_content_with_media(&clean_prompt, &context_media, &[])
-                .await;
+                .await
+            {
+                // Context media is optional. If Gemini rejects the request because
+                // of it (e.g. "Unable to process input image"), answer without it
+                // rather than failing the whole reply.
+                Err(e) if is_bad_request(&e) => {
+                    error!(
+                        "Gemini rejected the request with context media; retrying without it: {}",
+                        e
+                    );
+                    self.try_text_endpoints(&clean_prompt).await
+                }
+                other => other,
+            };
         }
 
         self.try_text_endpoints(&clean_prompt).await
@@ -1128,6 +1148,21 @@ fn parse_structured_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_invalid_requests_are_retried_without_media() {
+        let rejected = anyhow::anyhow!(
+            "Gemini API returned 400 Bad Request: {{\"error\": {{\"message\": \"Unable to process input image.\"}}}}"
+        );
+        assert!(is_bad_request(&rejected));
+        for other in [
+            "Gemini API returned 429 Too Many Requests after 3 retries",
+            "Gemini API returned 500 Internal Server Error after 3 retries",
+            "Daily rate limit reached",
+        ] {
+            assert!(!is_bad_request(&anyhow::anyhow!("{other}")), "{other}");
+        }
+    }
 
     #[test]
     fn preference_order_matches_selection_weighting() {

@@ -10,7 +10,7 @@ A Discord bot that follows specific channels and responds to various triggers in
 - Detects and responds to specific keywords
 - Performs searches via DuckDuckGo
 - Generates AI responses using Google's Gemini API with conversation context
-- Understands images and videos via multimodal Gemini API (attachments in conversation context are automatically included)
+- Understands images and videos via multimodal Gemini API (attachments and the still images of GIF and link embeds in recent conversation context are automatically included; a file is only sent if its bytes are actually an image or video, and if Gemini still rejects one the reply is generated without it)
 - YouTube URL passthrough for video understanding
 - Stores message history and attachment metadata in a SQLite database
 - Automatically trims the database to prevent excessive growth

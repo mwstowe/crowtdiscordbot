@@ -2,7 +2,7 @@ use anyhow::Result;
 use base64::Engine;
 use lazy_static::lazy_static;
 use regex::Regex;
-use serenity::model::channel::Message;
+use serenity::model::channel::{Embed, Message};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -84,10 +84,10 @@ pub async fn extract_media_from_message(
             continue;
         }
 
-        match download_and_encode(http_client, &attachment.url).await {
-            Ok(data) => {
+        match download_attachment(http_client, &attachment.url, content_type).await {
+            Ok((mime_type, data)) => {
                 items.push(MediaItem {
-                    mime_type: content_type.to_string(),
+                    mime_type,
                     data,
                     author: None,
                 });
@@ -121,10 +121,10 @@ pub async fn extract_media_from_message(
                 continue;
             }
 
-            match download_and_encode(http_client, &attachment.url).await {
-                Ok(data) => {
+            match download_attachment(http_client, &attachment.url, content_type).await {
+                Ok((mime_type, data)) => {
                     items.push(MediaItem {
-                        mime_type: content_type.to_string(),
+                        mime_type,
                         data,
                         author: None,
                     });
@@ -184,27 +184,62 @@ pub fn describe_attachments(msg: &Message) -> String {
         tags.push(format!("[Sticker: {}]", sticker.name));
     }
 
-    // Embeds (GIFs from Tenor/Giphy, unfurled links, etc.)
-    for embed in &msg.embeds {
-        // An embed that just mirrors an attachment we already tagged adds no value;
-        // but standalone GIF/image/link embeds are the common "empty message" source.
-        let kind = embed.kind.as_deref().unwrap_or("");
-        if let Some(url) = &embed.url {
-            if kind == "gifv" || kind == "video" {
-                tags.push(format!("[GIF: animated | image/gif | {url}]"));
-            } else if kind == "image" {
-                tags.push(format!("[Image: embed | image/gif | {url}]"));
-            } else {
-                // Link/article embed - include title if available for context
-                match &embed.title {
-                    Some(title) => tags.push(format!("[Link: {title} | {url}]")),
-                    None => tags.push(format!("[Link: {url}]")),
-                }
-            }
-        }
-    }
+    // Embeds (GIFs from Tenor/Giphy/Klipy, unfurled links, etc.)
+    tags.extend(msg.embeds.iter().filter_map(describe_embed));
 
     tags.join(" ")
+}
+
+fn is_youtube(embed: &Embed) -> bool {
+    let provider = embed
+        .provider
+        .as_ref()
+        .and_then(|p| p.name.as_deref())
+        .unwrap_or("");
+    let url = embed.url.as_deref().unwrap_or("");
+    provider.eq_ignore_ascii_case("YouTube")
+        || url.contains("youtube.com/")
+        || url.contains("youtu.be/")
+}
+
+/// The URL of an embed's still image, preferring Discord's proxy copy (the
+/// original host often refuses bots). An embed's own `url` is usually the web
+/// page it unfurls, not media, so it is never used as the media URL.
+fn embed_image_url(embed: &Embed) -> Option<&str> {
+    let thumbnail = embed
+        .thumbnail
+        .as_ref()
+        .map(|t| t.proxy_url.as_deref().unwrap_or(&t.url));
+    let image = embed
+        .image
+        .as_ref()
+        .map(|i| i.proxy_url.as_deref().unwrap_or(&i.url));
+    thumbnail.or(image).filter(|u| !u.is_empty())
+}
+
+/// A context tag for one embed. Animated and image embeds point at their still
+/// image so it can be shown to the model; YouTube videos and anything without
+/// an image become links with their titles.
+pub fn describe_embed(embed: &Embed) -> Option<String> {
+    let kind = embed.kind.as_deref().unwrap_or("");
+    let link = || {
+        let url = embed.url.as_deref()?;
+        Some(match &embed.title {
+            Some(title) => format!("[Link: {title} | {url}]"),
+            None => format!("[Link: {url}]"),
+        })
+    };
+    if matches!(kind, "gifv" | "video" | "image") && !is_youtube(embed) {
+        if let Some(media) = embed_image_url(embed) {
+            // The type is a hint; the downloaded bytes decide.
+            return Some(if kind == "image" {
+                format!("[Image: embed | image | {media}]")
+            } else {
+                format!("[GIF: animated | image | {media}]")
+            });
+        }
+    }
+    link()
 }
 
 /// Rules for which media in the conversation context may be attached to a request.
@@ -332,8 +367,9 @@ pub async fn fetch_media_from_context(
 ) -> Vec<MediaItem> {
     let urls = extract_media_urls_from_context(text, max_items, policy, now_ms());
     let mut items = Vec::new();
-    for (mime, url, author) in urls {
-        if let Some(data) = cache.get(&url) {
+    // The tag's type is only a hint; the downloaded bytes decide.
+    for (_tagged_mime, url, author) in urls {
+        if let Some((mime, data)) = cache.get(&url) {
             info!("Context media cache hit: {} posted by {:?}", url, author);
             items.push(MediaItem {
                 mime_type: mime,
@@ -342,13 +378,13 @@ pub async fn fetch_media_from_context(
             });
             continue;
         }
-        match download_and_encode(http_client, &url).await {
-            Ok(data) => {
+        match download_context_media(http_client, &url).await {
+            Ok((mime, data)) => {
                 info!(
                     "Fetched context media: {} ({}) posted by {:?}",
                     url, mime, author
                 );
-                cache.insert(&url, data.clone());
+                cache.insert(&url, &mime, data.clone());
                 items.push(MediaItem {
                     mime_type: mime,
                     data,
@@ -376,7 +412,8 @@ pub struct MediaCache {
 
 #[derive(Default)]
 struct CacheState {
-    entries: VecDeque<(String, String)>,
+    /// (key, (media type, base64 data)), oldest first.
+    entries: VecDeque<(String, (String, String))>,
     bytes: usize,
 }
 
@@ -385,17 +422,18 @@ impl MediaCache {
         url.split('?').next().unwrap_or(url)
     }
 
-    pub fn get(&self, url: &str) -> Option<String> {
+    /// The cached (media type, base64 data) for `url`.
+    pub fn get(&self, url: &str) -> Option<(String, String)> {
         let key = Self::key(url);
         let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state
             .entries
             .iter()
             .find(|(k, _)| k == key)
-            .map(|(_, data)| data.clone())
+            .map(|(_, entry)| entry.clone())
     }
 
-    pub fn insert(&self, url: &str, data: String) {
+    pub fn insert(&self, url: &str, mime: &str, data: String) {
         if data.len() > MAX_CACHE_BYTES {
             return;
         }
@@ -403,17 +441,17 @@ impl MediaCache {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
         if let Some(pos) = state.entries.iter().position(|(k, _)| *k == key) {
-            if let Some((_, old)) = state.entries.remove(pos) {
+            if let Some((_, (_, old))) = state.entries.remove(pos) {
                 state.bytes -= old.len();
             }
         }
         state.bytes += data.len();
-        state.entries.push_back((key, data));
+        state.entries.push_back((key, (mime.to_string(), data)));
 
         // Evict oldest entries until back under the size cap.
         while state.bytes > MAX_CACHE_BYTES {
             match state.entries.pop_front() {
-                Some((_, evicted)) => state.bytes -= evicted.len(),
+                Some((_, (_, evicted))) => state.bytes -= evicted.len(),
                 None => break,
             }
         }
@@ -421,16 +459,82 @@ impl MediaCache {
 }
 
 /// Download a URL and return base64-encoded content
-async fn download_and_encode(http_client: &reqwest::Client, url: &str) -> Result<String> {
+/// The media type of a file, from its first bytes. `None` for anything that
+/// isn't an image or video Gemini accepts (an HTML page, for one). Tags in the
+/// stored context can name the wrong type, and a web page sent as an image
+/// makes Gemini reject the whole request, so downloads are checked this way.
+pub fn sniff_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        // ISO media: MP4, or QuickTime when the brand says so.
+        if &bytes[8..12] == b"qt  " {
+            Some("video/quicktime")
+        } else {
+            Some("video/mp4")
+        }
+    } else if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        Some("video/webm")
+    } else {
+        None
+    }
+}
+
+/// Download a file: its bytes and the Content-Type it was served with.
+async fn download(http_client: &reqwest::Client, url: &str) -> Result<(Vec<u8>, String)> {
     let response = http_client.get(url).send().await?;
     if !response.status().is_success() {
         return Err(anyhow::anyhow!("HTTP {}", response.status()));
     }
+    let served_as = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .to_string();
     let bytes = response.bytes().await?;
     if bytes.len() > MAX_INLINE_SIZE {
         return Err(anyhow::anyhow!("Too large: {} bytes", bytes.len()));
     }
-    Ok(base64::engine::general_purpose::STANDARD.encode(&bytes))
+    Ok((bytes.to_vec(), served_as))
+}
+
+fn encode(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Download media named in the stored context, where the tagged type can be
+/// wrong (embed tags have pointed at web pages). Only files whose bytes are an
+/// image or video are accepted; returns their real type and base64 data.
+async fn download_context_media(
+    http_client: &reqwest::Client,
+    url: &str,
+) -> Result<(String, String)> {
+    let (bytes, served_as) = download(http_client, url).await?;
+    let Some(mime) = sniff_media_type(&bytes) else {
+        return Err(anyhow::anyhow!(
+            "not an image or video (served as {served_as})"
+        ));
+    };
+    Ok((mime.to_string(), encode(&bytes)))
+}
+
+/// Download a file uploaded to Discord. Discord's declared type is used unless
+/// the bytes say otherwise (it may list types the sniffer doesn't know, like MPEG).
+async fn download_attachment(
+    http_client: &reqwest::Client,
+    url: &str,
+    declared: &str,
+) -> Result<(String, String)> {
+    let (bytes, _) = download(http_client, url).await?;
+    let mime = sniff_media_type(&bytes).unwrap_or(declared);
+    Ok((mime.to_string(), encode(&bytes)))
 }
 
 #[cfg(test)]
@@ -581,15 +685,124 @@ mod tests {
     }
 
     #[test]
+    fn media_type_comes_from_the_bytes() {
+        assert_eq!(
+            sniff_media_type(b"\x89PNG\r\n\x1a\n...."),
+            Some("image/png")
+        );
+        assert_eq!(
+            sniff_media_type(&[0xFF, 0xD8, 0xFF, 0xE0, 0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(sniff_media_type(b"GIF89a...."), Some("image/gif"));
+        assert_eq!(
+            sniff_media_type(b"RIFF\0\0\0\0WEBPVP8 "),
+            Some("image/webp")
+        );
+        assert_eq!(sniff_media_type(b"\0\0\0\x18ftypmp42"), Some("video/mp4"));
+        assert_eq!(
+            sniff_media_type(b"\0\0\0\x14ftypqt  "),
+            Some("video/quicktime")
+        );
+        assert_eq!(
+            sniff_media_type(&[0x1A, 0x45, 0xDF, 0xA3, 1]),
+            Some("video/webm")
+        );
+        // The 2026-11-28 failure: a YouTube page tagged as a GIF.
+        assert_eq!(sniff_media_type(b"<!DOCTYPE html><html lang=\"en\">"), None);
+        assert_eq!(sniff_media_type(b"RIFF\0\0\0\0WAVE"), None);
+        assert_eq!(sniff_media_type(b""), None);
+    }
+
+    fn embed(json: serde_json::Value) -> Embed {
+        serde_json::from_value(json).expect("valid embed JSON")
+    }
+
+    #[test]
+    fn embeds_are_tagged_by_their_image_not_their_page() {
+        // A YouTube link unfurls as a "video" embed whose url is the watch page.
+        let youtube = embed(serde_json::json!({
+            "type": "video",
+            "url": "https://www.youtube.com/watch?v=Rc7_lCfbQP0",
+            "title": "Swing tune",
+            "provider": {"name": "YouTube", "url": "https://www.youtube.com"},
+            "thumbnail": {"url": "https://i.ytimg.com/vi/Rc7_lCfbQP0/hq.jpg",
+                          "proxy_url": "https://images-ext-1.discordapp.net/yt.jpg",
+                          "width": 480, "height": 360},
+            "video": {"url": "https://www.youtube.com/embed/Rc7_lCfbQP0", "width": 1280, "height": 720}
+        }));
+        assert_eq!(
+            describe_embed(&youtube).as_deref(),
+            Some("[Link: Swing tune | https://www.youtube.com/watch?v=Rc7_lCfbQP0]")
+        );
+
+        // A GIF site embed: the url is a web page; the still image is the proxied thumbnail.
+        let gif = embed(serde_json::json!({
+            "type": "gifv",
+            "url": "https://klipy.com/gifs/rick-and-morty-staring",
+            "provider": {"name": "Klipy"},
+            "thumbnail": {"url": "https://static.klipy.com/a.png",
+                          "proxy_url": "https://images-ext-1.discordapp.net/a.png",
+                          "width": 498, "height": 280},
+            "video": {"url": "https://static.klipy.com/a.mp4", "width": 498, "height": 280}
+        }));
+        assert_eq!(
+            describe_embed(&gif).as_deref(),
+            Some("[GIF: animated | image | https://images-ext-1.discordapp.net/a.png]")
+        );
+
+        // Without a proxy copy the original thumbnail is used; image embeds likewise.
+        let image = embed(serde_json::json!({
+            "type": "image",
+            "url": "https://i.imgur.com/x.jpg",
+            "thumbnail": {"url": "https://i.imgur.com/x.jpg", "width": 10, "height": 10}
+        }));
+        assert_eq!(
+            describe_embed(&image).as_deref(),
+            Some("[Image: embed | image | https://i.imgur.com/x.jpg]")
+        );
+
+        // An animated embed with no image falls back to a link; articles are links.
+        let bare = embed(serde_json::json!({"type": "gifv", "url": "https://tenor.com/view/x"}));
+        assert_eq!(
+            describe_embed(&bare).as_deref(),
+            Some("[Link: https://tenor.com/view/x]")
+        );
+        let article = embed(serde_json::json!({
+            "type": "article", "url": "https://hightimes.com/news/x", "title": "GTA VI",
+            "thumbnail": {"url": "https://hightimes.com/x.jpg", "width": 1, "height": 1}
+        }));
+        assert_eq!(
+            describe_embed(&article).as_deref(),
+            Some("[Link: GTA VI | https://hightimes.com/news/x]")
+        );
+        assert_eq!(
+            describe_embed(&embed(serde_json::json!({"type": "rich"}))),
+            None
+        );
+
+        // The new tags are picked up as context media; links are not.
+        let context = format!(
+            "Queued: {}\nFemme: {}",
+            describe_embed(&gif).unwrap(),
+            describe_embed(&youtube).unwrap()
+        );
+        let found = extract_media_urls_from_context(&context, 3, &open(), now_ms());
+        let urls: Vec<&str> = found.iter().map(|(_, url, _)| url.as_str()).collect();
+        assert_eq!(urls, vec!["https://images-ext-1.discordapp.net/a.png"]);
+    }
+
+    #[test]
     fn cache_ignores_query_string_and_evicts_oldest() {
         let cache = MediaCache::default();
         cache.insert(
             "https://cdn.example.com/attachments/1/2/a.png?ex=1",
+            "image/png",
             "AAA".into(),
         );
         assert_eq!(
             cache.get("https://cdn.example.com/attachments/1/2/a.png?ex=999&hm=z"),
-            Some("AAA".to_string())
+            Some(("image/png".to_string(), "AAA".to_string()))
         );
         assert_eq!(
             cache.get("https://cdn.example.com/attachments/1/3/b.png"),
@@ -598,8 +811,8 @@ mod tests {
 
         // Fill past the cap with large entries; the oldest must go first.
         let big = "x".repeat(MAX_CACHE_BYTES / 2 + 1);
-        cache.insert("https://e.com/1", big.clone());
-        cache.insert("https://e.com/2", big);
+        cache.insert("https://e.com/1", "image/png", big.clone());
+        cache.insert("https://e.com/2", "image/png", big);
         assert_eq!(cache.get("https://e.com/1"), None);
         assert!(cache.get("https://e.com/2").is_some());
     }
