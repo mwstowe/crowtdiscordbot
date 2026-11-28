@@ -32,6 +32,7 @@ mod gemini_api;
 mod giphy;
 mod http_retry;
 mod image_generation;
+mod interpret;
 mod lastseen;
 mod masterlist;
 mod media_utils;
@@ -283,6 +284,9 @@ fn build_help_message(include_imagine: bool) -> String {
         lines.push("!imagine [text] - Generate an image");
     }
     lines.push("!alive [name] - Check if a celebrity is alive or dead");
+    lines.push(
+        "!interpret [name] - Guess what the last message (or that person's) means; reply to a message to pick it",
+    );
     lines.push("!info - Show bot statistics");
     lines.join("\n")
 }
@@ -1527,6 +1531,22 @@ impl Bot {
                             .await
                         {
                             error!("Error sending usage message: {:?}", e);
+                        }
+                    }
+                    "interpret" => {
+                        let bot_id = self.get_bot_user_id(ctx).await.to_string();
+                        if let Err(e) = interpret::handle(
+                            &ctx.http,
+                            msg,
+                            masterlist::args_text(&msg.content),
+                            self.gemini_client.as_ref(),
+                            self.message_db.as_ref(),
+                            bot_id,
+                            &self.bot_name,
+                        )
+                        .await
+                        {
+                            error!("Error handling interpret command: {:?}", e);
                         }
                     }
                     "alive" | "dead" => {

@@ -96,6 +96,8 @@ A Discord bot that follows specific channels and responds to various triggers in
 - `!masterofallscience [term]` - ⚠️ **Deprecated** - Service has been shut down (suggests alternatives)
 - `!imagine [text]` - Generate an image (if configured)
 - `!alive [name]` - Check if a celebrity is alive or dead
+- `!interpret` - Crow's best guess at what the last message in the channel means
+- `!interpret [name]` - The same for the last message by that person (a name, part of one, or an @mention). Reply to a message with `!interpret` to pick that message instead. See [Interpreting Messages](#interpreting-messages).
 - `!info` - Show bot statistics
 
 ## AI Response Feature
@@ -128,6 +130,30 @@ The prompt sent to Gemini can be customized by setting the `GEMINI_PROMPT_WRAPPE
 - `{context}` - Recent conversation history (last 5 messages)
 
 You can also configure which Gemini model to use by setting the `GEMINI_API_ENDPOINT` in your `CrowConfig.toml` file. This allows you to switch between different models like `gemini-3.5-flash-lite`, `gemini-2.5-flash` or `gemini-2.5-pro`.
+
+## Interpreting Messages
+
+`!interpret` asks Crow what a message probably means, for when someone's message
+is cryptic. Which message it picks:
+
+- `!interpret` alone: the last message in the channel by anyone.
+- `!interpret shining`: the last message in the channel by anyone whose username or
+  display name contains "shining", so one person's similarly named accounts are all
+  covered. An @mention picks that exact account.
+- Replying to a message with `!interpret`: that message, however old.
+
+Commands, blank messages and Crow's own messages are skipped when picking the latest
+message. The name lookup uses the message history database; replying works without it.
+
+Crow sees the eight messages before the target and the names of people recently active
+in the channel, because a cryptic message is usually a reaction to something just said.
+YouTube links are described by their titles, looked up through YouTube's oEmbed endpoint
+(the bot never fetches the posted URL itself), and recently posted images are passed
+to the model. The answer is a short, dry, sincere guess. The prompt forbids comments on the
+writer's health, sobriety or intelligence, and forbids inventing references.
+
+The reply quotes the message being interpreted, with links wrapped so Discord doesn't
+embed them again, and pings only the person who asked.
 
 ## Quiet Channels
 
