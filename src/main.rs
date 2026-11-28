@@ -285,7 +285,7 @@ fn build_help_message(include_imagine: bool) -> String {
     }
     lines.push("!alive [name] - Check if a celebrity is alive or dead");
     lines.push(
-        "!interpret [name] - Guess what the last message (or that person's) means; reply to a message to pick it",
+        "!interpret [name] - Guess what the last thing said (or said by that person) means; reply to a message to pick it",
     );
     lines.push("!info - Show bot statistics");
     lines.join("\n")

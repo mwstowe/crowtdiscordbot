@@ -1,16 +1,22 @@
-//! `!interpret`: Crow's best guess at what a chat message means.
+//! `!interpret`: Crow's best guess at what someone meant.
 //!
 //! `!interpret` takes the last thing anyone said in this channel, and
-//! `!interpret <name>` (or an @mention) the last thing that person said. Replying
-//! to a message with `!interpret` picks that message instead.
+//! `!interpret <name>` (or an @mention) the last thing that person said.
+//! Replying to a message with `!interpret` picks the thing that message is part of.
+//!
+//! "The last thing someone said" is their latest uninterrupted run of messages:
+//! people often say one thing across several lines. The run ends at anyone
+//! else's message (the bot's included), at a long pause, or at a size limit.
+//! The person's own commands and blank messages don't end it but aren't part of it.
+//!
 //! Name matching is a substring match on username and display name, so one
 //! person's similarly named accounts (`shining`, `shining_teh_`, `shining|work`)
 //! are all found.
 //!
-//! The guess uses the few messages before the target, because chat messages are
+//! The guess uses the few messages before the run, because chat messages are
 //! usually reactions to something just said. YouTube links are described by
 //! their titles (fetched from YouTube's fixed oEmbed endpoint, never from the
-//! user's URL), and attached images reach the model through the usual
+//! user's URL), and recent images reach the model through the usual
 //! context-media handling in `GeminiClient::generate_content`.
 
 use crate::display_name;
@@ -25,17 +31,24 @@ use std::time::Duration;
 use tokio_rusqlite::Connection;
 use tracing::{error, info};
 
-/// Messages of conversation given to the model before the target.
+/// Messages of conversation given to the model before the run.
 const CONTEXT_MESSAGES: usize = 8;
-/// Longest excerpt of the interpreted message quoted back in the reply.
-const QUOTE_SNIPPET: usize = 300;
+/// Most messages in one run.
+pub const MAX_RUN: usize = 12;
+/// A longer pause between two of someone's messages starts a new run.
+pub const MAX_PAUSE_SECS: i64 = 15 * 60;
+/// Neighbouring messages read when growing a run (the person's skipped
+/// commands and blank messages count too, so this is more than `MAX_RUN`).
+const RUN_SCAN: usize = 40;
+/// Longest excerpt of the interpreted text quoted back in the reply.
+const QUOTE_SNIPPET: usize = 400;
 /// Longest guess accepted from the model.
 const MAX_GUESS: usize = 900;
 /// Messages scanned for the names of people active in the channel.
 const PARTICIPANT_WINDOW: usize = 150;
 /// Most participant names given to the model.
 const MAX_PARTICIPANTS: usize = 30;
-/// YouTube links looked up per message.
+/// YouTube links looked up per run.
 const MAX_LINK_TITLES: usize = 3;
 
 lazy_static::lazy_static! {
@@ -47,7 +60,7 @@ lazy_static::lazy_static! {
 // Target selection
 // ---------------------------------------------------------------------------
 
-/// Whose latest message to interpret when the command isn't a reply.
+/// Whose latest run of messages to interpret when the command isn't a reply.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Who {
     Anyone,
@@ -70,8 +83,23 @@ pub fn parse_who(args: &str) -> Who {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     pub row_id: i64,
+    /// The stored username, which identifies the person (relayed gateway
+    /// users all share one bot account, so the account id can't).
+    pub author: String,
+    /// The name shown in chat.
     pub name: String,
     pub content: String,
+    /// Unix seconds.
+    pub timestamp: i64,
+}
+
+impl ChatMessage {
+    /// A command or an empty message: part of the person's turn, but not
+    /// something they said.
+    fn is_noise(&self) -> bool {
+        let text = self.content.trim();
+        text.is_empty() || text.starts_with('!')
+    }
 }
 
 /// Escape `\`, `%` and `_` so a name is matched literally inside LIKE. Names
@@ -87,13 +115,19 @@ fn escape_like(s: &str) -> String {
     out
 }
 
+const COLUMNS: &str = "id, author, display_name, content, timestamp";
+
 fn row_to_message(row: &rusqlite::Row) -> rusqlite::Result<ChatMessage> {
     let author: String = row.get(1)?;
     let display: Option<String> = row.get(2)?;
     Ok(ChatMessage {
         row_id: row.get(0)?,
-        name: display.filter(|d| !d.trim().is_empty()).unwrap_or(author),
+        name: display
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| author.clone()),
+        author,
         content: row.get(3)?,
+        timestamp: row.get(4)?,
     })
 }
 
@@ -104,9 +138,9 @@ pub async fn find_by_message_id(
 ) -> Result<Option<ChatMessage>> {
     Ok(db
         .call(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, author, display_name, content FROM messages WHERE message_id = ?1",
-            )?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {COLUMNS} FROM messages WHERE message_id = ?1"
+            ))?;
             let mut rows = stmt.query_map([message_id], row_to_message)?;
             rows.next().transpose()
         })
@@ -134,7 +168,7 @@ pub async fn find_latest_by(
                 ),
             };
             let mut stmt = conn.prepare(&format!(
-                "SELECT id, author, display_name, content FROM messages \
+                "SELECT {COLUMNS} FROM messages \
                   WHERE channel_id = ?1 AND {filter} \
                     AND author_id != ?3 AND lower(author) != lower(?4) \
                     AND trim(content) != '' AND content NOT LIKE '!%' \
@@ -149,7 +183,83 @@ pub async fn find_latest_by(
         .await?)
 }
 
-/// The non-blank messages in `channel_id` stored just before row `before_row`, oldest first.
+/// Up to `limit` messages in `channel_id` next to row `row_id`, nearest first:
+/// the ones before it (`before = true`) or after it.
+async fn neighbours(
+    db: &Connection,
+    channel_id: String,
+    row_id: i64,
+    before: bool,
+    limit: usize,
+) -> Result<Vec<ChatMessage>> {
+    let (cmp, order) = if before { ("<", "DESC") } else { (">", "ASC") };
+    Ok(db
+        .call(move |conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {COLUMNS} FROM messages \
+                  WHERE channel_id = ?1 AND id {cmp} ?2 ORDER BY id {order} LIMIT ?3"
+            ))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![channel_id, row_id, limit as i64],
+                    row_to_message,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, rusqlite::Error>(rows)
+        })
+        .await?)
+}
+
+/// Grow `anchor`'s run of messages in one direction. `neighbours` are the
+/// messages next to it, nearest first. Stops at someone else's message, at a
+/// pause longer than [`MAX_PAUSE_SECS`], or after `room` messages. The person's
+/// own commands and blank messages are stepped over but not kept. Returns the
+/// kept messages, nearest first.
+pub fn extend_run(
+    anchor: &ChatMessage,
+    neighbours: &[ChatMessage],
+    room: usize,
+) -> Vec<ChatMessage> {
+    let mut kept = Vec::new();
+    let mut last_time = anchor.timestamp;
+    for message in neighbours {
+        if kept.len() >= room
+            || message.author != anchor.author
+            || (message.timestamp - last_time).abs() > MAX_PAUSE_SECS
+        {
+            break;
+        }
+        last_time = message.timestamp;
+        if !message.is_noise() {
+            kept.push(message.clone());
+        }
+    }
+    kept
+}
+
+/// The run `anchor` belongs to, oldest first. `both_ways` also takes what the
+/// person said right after it (used for replies; the latest message has
+/// nothing after it worth taking).
+pub async fn run_around(
+    db: &Connection,
+    channel_id: String,
+    anchor: ChatMessage,
+    both_ways: bool,
+) -> Result<Vec<ChatMessage>> {
+    let before = neighbours(db, channel_id.clone(), anchor.row_id, true, RUN_SCAN).await?;
+    let mut run = extend_run(&anchor, &before, MAX_RUN - 1);
+    run.reverse();
+    let room = MAX_RUN - 1 - run.len();
+    run.push(anchor.clone());
+    if both_ways && room > 0 {
+        let after = neighbours(db, channel_id, anchor.row_id, false, RUN_SCAN).await?;
+        run.extend(extend_run(&anchor, &after, room));
+    }
+    Ok(run)
+}
+
+/// The non-blank messages in `channel_id` stored just before row `before_row`,
+/// oldest first.
 pub async fn context_before(
     db: &Connection,
     channel_id: String,
@@ -158,10 +268,11 @@ pub async fn context_before(
 ) -> Result<Vec<ChatMessage>> {
     Ok(db
         .call(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, author, display_name, content FROM messages \
-                  WHERE channel_id = ?1 AND id < ?2 AND trim(content) != '' ORDER BY id DESC LIMIT ?3",
-            )?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {COLUMNS} FROM messages \
+                  WHERE channel_id = ?1 AND id < ?2 AND trim(content) != '' \
+                  ORDER BY id DESC LIMIT ?3"
+            ))?;
             let mut messages = stmt
                 .query_map(
                     rusqlite::params![channel_id, before_row, limit as i64],
@@ -184,10 +295,9 @@ pub async fn recent_participants(
 ) -> Result<Vec<String>> {
     Ok(db
         .call(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, author, display_name, content FROM messages \
-                  WHERE channel_id = ?1 ORDER BY id DESC LIMIT ?2",
-            )?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {COLUMNS} FROM messages WHERE channel_id = ?1 ORDER BY id DESC LIMIT ?2"
+            ))?;
             let rows = stmt
                 .query_map(rusqlite::params![channel_id, window as i64], row_to_message)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -270,13 +380,27 @@ async fn youtube_titles(http: &reqwest::Client, text: &str) -> Vec<(String, Stri
 // Prompt and reply
 // ---------------------------------------------------------------------------
 
+/// The prompt for interpreting `run` (one person's messages, oldest first).
 pub fn build_prompt(
     personality: &str,
-    target: &ChatMessage,
+    run: &[ChatMessage],
     context: &[ChatMessage],
     link_titles: &[(String, String)],
     participants: &[String],
 ) -> String {
+    let name = run.last().map(|m| m.name.as_str()).unwrap_or("someone");
+    let said = match run {
+        [one] => format!("The message from {name}:\n{}", one.content),
+        _ => format!(
+            "{name} sent these {} messages in a row, oldest first. Treat them as one thing \
+             they were saying:\n{}",
+            run.len(),
+            run.iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    };
     let conversation = if context.is_empty() {
         "(none available)".to_string()
     } else {
@@ -322,9 +446,7 @@ pub fn build_prompt(
         - Don't invent facts about anyone in the chat, and don't put invented words in quotation marks.\n\n\
         People recently active in the chat: {people}\n\n\
         Conversation just before it, oldest first:\n{conversation}\n\n\
-        The message from {name}:\n{content}{links}",
-        name = target.name,
-        content = target.content,
+        {said}{links}"
     )
 }
 
@@ -365,14 +487,23 @@ pub fn clean_guess(raw: &str) -> String {
     truncate(guess, MAX_GUESS)
 }
 
-pub fn format_reply(target: &ChatMessage, guess: &str) -> String {
-    // The stored text carries attachment tags with signed CDN URLs; show only names.
-    let shown = media_utils::strip_media_urls_from_context(&target.content);
-    let quoted = truncate(shown.trim(), QUOTE_SNIPPET).replace('\n', " ");
+/// The run quoted back (messages separated by " / "), then the guess.
+pub fn format_reply(run: &[ChatMessage], guess: &str) -> String {
+    let name = run.last().map(|m| m.name.as_str()).unwrap_or("someone");
+    // Stored text carries attachment tags with signed CDN URLs; show only names.
+    let quoted = run
+        .iter()
+        .map(|m| {
+            media_utils::strip_media_urls_from_context(&m.content)
+                .trim()
+                .replace('\n', " ")
+        })
+        .collect::<Vec<_>>()
+        .join(" / ");
     format!(
         "{}: \u{201c}{}\u{201d}\nBest guess: {}",
-        display_name::escape_markdown(&target.name),
-        suppress_embeds(&quoted),
+        display_name::escape_markdown(name),
+        suppress_embeds(&truncate(&quoted, QUOTE_SNIPPET)),
         guess
     )
 }
@@ -381,15 +512,35 @@ pub fn format_reply(target: &ChatMessage, guess: &str) -> String {
 // Command
 // ---------------------------------------------------------------------------
 
-/// The message to interpret and what the model is told about its surroundings.
+/// What to interpret and what the model is told about its surroundings.
 struct Resolved {
-    target: ChatMessage,
+    run: Vec<ChatMessage>,
     context: Vec<ChatMessage>,
     participants: Vec<String>,
 }
 
-/// Work out the target message and its context. `Err` holds the message for the user.
-async fn resolve_target(
+/// The replied-to message when the bot never stored it (too old, or the
+/// database is off). It is interpreted alone.
+fn unstored_reply(replied: &Message) -> ChatMessage {
+    let name = if replied.author.bot {
+        display_name::extract_gateway_username(replied)
+    } else {
+        None
+    }
+    .or_else(|| replied.author.global_name.clone())
+    .unwrap_or_else(|| replied.author.name.clone());
+    let tags = media_utils::describe_attachments(replied);
+    ChatMessage {
+        row_id: 0,
+        author: replied.author.name.clone(),
+        name,
+        content: format!("{} {tags}", replied.content).trim().to_string(),
+        timestamp: replied.timestamp.unix_timestamp(),
+    }
+}
+
+/// Work out what to interpret and its context. `Err` holds the message for the user.
+async fn resolve(
     db: Option<&Arc<Connection>>,
     msg: &Message,
     args: &str,
@@ -398,7 +549,8 @@ async fn resolve_target(
 ) -> std::result::Result<Resolved, String> {
     let channel_id = msg.channel_id.to_string();
 
-    let target = if let Some(replied) = &msg.referenced_message {
+    // The message the run is built around, and whether to look after it too.
+    let (anchor, is_reply) = if let Some(replied) = &msg.referenced_message {
         let stored = match db {
             Some(db) => find_by_message_id(db, replied.id.to_string())
                 .await
@@ -408,28 +560,13 @@ async fn resolve_target(
                 }),
             None => None,
         };
-        // Not stored (too old, or the database is off): use the message itself.
-        stored.unwrap_or_else(|| {
-            let name = if replied.author.bot {
-                display_name::extract_gateway_username(replied)
-            } else {
-                None
-            }
-            .or_else(|| replied.author.global_name.clone())
-            .unwrap_or_else(|| replied.author.name.clone());
-            let tags = media_utils::describe_attachments(replied);
-            ChatMessage {
-                row_id: 0,
-                name,
-                content: format!("{} {tags}", replied.content).trim().to_string(),
-            }
-        })
+        (stored.unwrap_or_else(|| unstored_reply(replied)), true)
     } else {
         let who = parse_who(args);
         let Some(db) = db else {
             return Err(
                 "I can't look up recent messages without the message history database. \
-                        Reply to the message with !interpret instead."
+                 Reply to the message with !interpret instead."
                     .to_string(),
             );
         };
@@ -441,7 +578,7 @@ async fn resolve_target(
             ),
         };
         match find_latest_by(db, channel_id.clone(), who, bot_id, bot_name.to_string()).await {
-            Ok(Some(found)) => found,
+            Ok(Some(found)) => (found, false),
             Ok(None) => return Err(not_found),
             Err(e) => {
                 error!("Failed to look up messages for !interpret: {:?}", e);
@@ -450,20 +587,28 @@ async fn resolve_target(
         }
     };
 
-    if target.content.trim().is_empty() {
+    if anchor.content.trim().is_empty() {
         return Err("That message has no text or media for me to interpret.".to_string());
     }
 
-    let context = match db {
-        Some(db) if target.row_id > 0 => {
-            context_before(db, channel_id.clone(), target.row_id, CONTEXT_MESSAGES)
-                .await
-                .unwrap_or_else(|e| {
-                    error!("Failed to load context for !interpret: {:?}", e);
-                    Vec::new()
-                })
-        }
-        _ => Vec::new(),
+    let stored_db = db.filter(|_| anchor.row_id > 0);
+    let run = match stored_db {
+        Some(db) => run_around(db, channel_id.clone(), anchor.clone(), is_reply)
+            .await
+            .unwrap_or_else(|e| {
+                error!("Failed to load the rest of the run for !interpret: {:?}", e);
+                vec![anchor.clone()]
+            }),
+        None => vec![anchor],
+    };
+    let context = match stored_db {
+        Some(db) => context_before(db, channel_id.clone(), run[0].row_id, CONTEXT_MESSAGES)
+            .await
+            .unwrap_or_else(|e| {
+                error!("Failed to load context for !interpret: {:?}", e);
+                Vec::new()
+            }),
+        None => Vec::new(),
     };
     let participants = match db {
         Some(db) => recent_participants(db, channel_id, PARTICIPANT_WINDOW, MAX_PARTICIPANTS)
@@ -475,7 +620,7 @@ async fn resolve_target(
         None => Vec::new(),
     };
     Ok(Resolved {
-        target,
+        run,
         context,
         participants,
     })
@@ -493,37 +638,41 @@ pub async fn handle(
 ) -> Result<()> {
     let reply = match gemini {
         None => "Interpreting needs the Gemini API, which isn't configured.".to_string(),
-        Some(gemini) => match resolve_target(db, msg, args, bot_id, bot_name).await {
+        Some(gemini) => match resolve(db, msg, args, bot_id, bot_name).await {
             Err(message) => message,
             Ok(Resolved {
-                target,
+                run,
                 context,
                 participants,
             }) => {
                 if let Err(e) = msg.channel_id.broadcast_typing(http).await {
                     error!("Failed to send typing indicator: {:?}", e);
                 }
-                let titles = youtube_titles(gemini.http_client(), &target.content).await;
+                let all_text = run
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let titles = youtube_titles(gemini.http_client(), &all_text).await;
                 let prompt = build_prompt(
                     gemini.prompt_templates().personality(),
-                    &target,
+                    &run,
                     &context,
                     &titles,
                     &participants,
                 );
+                let names: Vec<String> = run.iter().map(|m| m.name.clone()).collect();
                 info!(
-                    "Interpreting message from {} ({} context messages, {} link titles)",
-                    target.name,
+                    "Interpreting {} message(s) from {} ({} context messages, {} link titles)",
+                    run.len(),
+                    names.last().map(String::as_str).unwrap_or("?"),
                     context.len(),
                     titles.len()
                 );
                 match gemini.generate_content(&prompt).await {
                     Ok(raw) => {
-                        let guess = display_name::escape_names_in_text(
-                            &clean_guess(&raw),
-                            std::slice::from_ref(&target.name),
-                        );
-                        format_reply(&target, &guess)
+                        let guess = display_name::escape_names_in_text(&clean_guess(&raw), &names);
+                        format_reply(&run, &guess)
                     }
                     Err(e) => {
                         error!("Gemini call for !interpret failed: {:?}", e);
@@ -548,11 +697,13 @@ pub async fn handle(
 mod tests {
     use super::*;
 
-    fn chat(name: &str, content: &str) -> ChatMessage {
+    fn chat(author: &str, content: &str, timestamp: i64) -> ChatMessage {
         ChatMessage {
             row_id: 1,
-            name: name.into(),
+            author: author.into(),
+            name: author.into(),
             content: content.into(),
+            timestamp,
         }
     }
 
@@ -572,6 +723,147 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_run_ends_at_someone_else_a_long_pause_or_the_size_limit() {
+        let anchor = chat("sh", "last", 1000);
+        let before = [
+            chat("sh", "two", 990),
+            chat("sh", "!quote clown", 980), // his command: stepped over
+            chat("sh", "  ", 970),           // blank: stepped over
+            chat("sh", "one", 960),
+            chat("queued", "what?", 950), // someone else: ends the run
+            chat("sh", "older", 940),
+        ];
+        let texts = |v: Vec<ChatMessage>| v.into_iter().map(|m| m.content).collect::<Vec<_>>();
+        assert_eq!(texts(extend_run(&anchor, &before, 10)), vec!["two", "one"]);
+        assert_eq!(texts(extend_run(&anchor, &before, 1)), vec!["two"]);
+
+        // A pause longer than MAX_PAUSE_SECS between two of his messages ends it.
+        let paused = [
+            chat("sh", "soon after", 1000 - 60),
+            chat("sh", "much earlier", 1000 - 60 - MAX_PAUSE_SECS - 1),
+        ];
+        assert_eq!(texts(extend_run(&anchor, &paused, 10)), vec!["soon after"]);
+        // A different username is a different person, even with the same display name.
+        let mut lookalike = chat("other", "x", 999);
+        lookalike.name = "sh".into();
+        assert!(extend_run(&anchor, &[lookalike], 10).is_empty());
+    }
+
+    /// Rows of the test channel, oldest first:
+    /// (message id, channel, author id, username, display name, text, time).
+    const ROWS: &[(&str, &str, &str, &str, &str, &str, i64)] = &[
+        (
+            "m1",
+            "c1",
+            "u1",
+            "shining_59727",
+            "shining",
+            "old account message",
+            0,
+        ),
+        (
+            "m9",
+            "c1",
+            "u5",
+            "shiningxteh",
+            "shiningXteh",
+            "not him",
+            10,
+        ),
+        (
+            "m2",
+            "c1",
+            "2",
+            "queued",
+            "Queued",
+            "what are we watching",
+            100,
+        ),
+        (
+            "m3",
+            "c1",
+            "u3",
+            "shining_teh_6813",
+            "shining_teh_",
+            "Richa!",
+            110,
+        ),
+        (
+            "m4",
+            "c1",
+            "u3",
+            "shining_teh_6813",
+            "shining_teh_",
+            "dal-X may fly",
+            120,
+        ),
+        (
+            "m5",
+            "c1",
+            "u3",
+            "shining_teh_6813",
+            "shining_teh_",
+            "!quote clown",
+            130,
+        ),
+        (
+            "m6",
+            "c1",
+            "u3",
+            "shining_teh_6813",
+            "shining_teh_",
+            "   ",
+            140,
+        ),
+        (
+            "m7",
+            "c1",
+            "u3",
+            "shining_teh_6813",
+            "shining_teh_",
+            "for a white guy.",
+            150,
+        ),
+        (
+            "m8",
+            "c1",
+            "bot",
+            "Crow",
+            "Crow",
+            "shining_teh_ meant: ...",
+            160,
+        ),
+        (
+            "m10",
+            "c1",
+            "u4",
+            "shiningwork_42456",
+            "shining|work",
+            "pOTE SmOT",
+            170,
+        ),
+        (
+            "m11",
+            "c2",
+            "u3",
+            "shining_teh_6813",
+            "shining_teh_",
+            "other channel",
+            200,
+        ),
+        // Long after his previous message: a separate run.
+        (
+            "m12",
+            "c1",
+            "u4",
+            "shiningwork_42456",
+            "shining|work",
+            "SmOT again",
+            5000,
+        ),
+    ];
+
     async fn test_db() -> Connection {
         let db = Connection::open_in_memory().await.unwrap();
         db.call(|conn| {
@@ -581,79 +873,18 @@ mod tests {
                     guild_id TEXT, author_id TEXT NOT NULL, author TEXT NOT NULL,
                     display_name TEXT, content TEXT NOT NULL, timestamp INTEGER NOT NULL,
                     referenced_message_id TEXT);",
-            )
-        })
-        .await
-        .unwrap();
-        // (message id, channel, author id, username, display name, text)
-        let rows = [
-            (
-                "m1",
-                "c1",
-                "u1",
-                "shining_59727",
-                "shining",
-                "old account message",
-            ),
-            ("m9", "c1", "u5", "shiningxteh", "shiningXteh", "not him"),
-            ("m2", "c1", "2", "queued", "Queued", "what are we watching"),
-            (
-                "m3",
-                "c1",
-                "u3",
-                "shining_teh_6813",
-                "shining_teh_",
-                "Richa! dal-X may fly",
-            ),
-            (
-                "m4",
-                "c2",
-                "u3",
-                "shining_teh_6813",
-                "shining_teh_",
-                "other channel",
-            ),
-            (
-                "m5",
-                "c1",
-                "u3",
-                "shining_teh_6813",
-                "shining_teh_",
-                "!quote clown",
-            ),
-            ("m6", "c1", "u3", "shining_teh_6813", "shining_teh_", "   "),
-            ("m7", "c1", "bot", "Crow", "Crow", "shining_teh_ meant: ..."),
-            (
-                "m8",
-                "c1",
-                "u4",
-                "shiningwork_42456",
-                "shining|work",
-                "pOTE SmOT",
-            ),
-        ];
-        for (i, (mid, ch, aid, author, display, content)) in rows.iter().enumerate() {
-            let values = (
-                mid.to_string(),
-                ch.to_string(),
-                aid.to_string(),
-                author.to_string(),
-                display.to_string(),
-                content.to_string(),
-                i as i64,
-            );
-            db.call(move |conn| {
+            )?;
+            for (mid, ch, aid, author, display, content, ts) in ROWS {
                 conn.execute(
                     "INSERT INTO messages (message_id, channel_id, author_id, author, display_name, \
                      content, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    rusqlite::params![
-                        values.0, values.1, values.2, values.3, values.4, values.5, values.6
-                    ],
-                )
-            })
-            .await
-            .unwrap();
-        }
+                    rusqlite::params![mid, ch, aid, author, display, content, ts],
+                )?;
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .await
+        .unwrap();
         db
     }
 
@@ -663,28 +894,42 @@ mod tests {
             .unwrap()
     }
 
+    fn texts(run: &[ChatMessage]) -> Vec<&str> {
+        run.iter().map(|m| m.content.as_str()).collect()
+    }
+
     #[tokio::test]
     async fn finds_the_latest_real_message_from_any_of_a_persons_accounts() {
         let db = test_db().await;
-        // "shining" covers all three of his accounts; the newest real message wins.
+        // "shining" covers all of his accounts; the newest real message wins.
         let found = latest(&db, Who::Name("shining".into())).await.unwrap();
         assert_eq!(
             (found.name.as_str(), found.content.as_str()),
-            ("shining|work", "pOTE SmOT")
+            ("shining|work", "SmOT again")
         );
 
-        // Commands, blank messages, other channels and the bot itself are skipped.
+        // Commands, blank messages, other channels and the bot are skipped.
         let found = latest(&db, Who::Name("shining_teh_".into())).await.unwrap();
-        assert_eq!(found.content, "Richa! dal-X may fly");
+        assert_eq!(found.content, "for a white guy.");
         assert!(latest(&db, Who::Name("crow".into())).await.is_none());
 
         // "_" is literal: "shining_teh" must not match "shiningXteh".
-        let found = latest(&db, Who::Name("shining_teh".into())).await.unwrap();
-        assert_eq!(found.name, "shining_teh_");
-        let found = latest(&db, Who::Name("shiningXteh".into())).await.unwrap();
-        assert_eq!(found.content, "not him");
+        assert_eq!(
+            latest(&db, Who::Name("shining_teh".into()))
+                .await
+                .unwrap()
+                .name,
+            "shining_teh_"
+        );
+        assert_eq!(
+            latest(&db, Who::Name("shiningXteh".into()))
+                .await
+                .unwrap()
+                .content,
+            "not him"
+        );
 
-        // Mentions match the account id; matching is case-insensitive by name.
+        // Mentions match the account id; names are case-insensitive.
         assert_eq!(latest(&db, Who::Mention(2)).await.unwrap().name, "Queued");
         assert!(latest(&db, Who::Mention(99)).await.is_none());
         assert_eq!(
@@ -696,9 +941,11 @@ mod tests {
         );
         assert!(latest(&db, Who::Name("nobody".into())).await.is_none());
 
-        // Bare !interpret: the last real message from anyone, skipping the
-        // bot's reply and any commands after it.
-        assert_eq!(latest(&db, Who::Anyone).await.unwrap().content, "pOTE SmOT");
+        // Bare !interpret: the last real message from anyone.
+        assert_eq!(
+            latest(&db, Who::Anyone).await.unwrap().content,
+            "SmOT again"
+        );
         let in_c2 = find_latest_by(&db, "c2".into(), Who::Anyone, "bot".into(), "Crow".into())
             .await
             .unwrap()
@@ -711,22 +958,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn context_is_the_channels_messages_just_before_oldest_first() {
+    async fn the_last_thing_said_is_the_whole_uninterrupted_run() {
         let db = test_db().await;
-        let target = find_by_message_id(&db, "m8".into()).await.unwrap().unwrap();
-        let context = context_before(&db, "c1".into(), target.row_id, 3)
+        // His latest message, plus what he said right before it. His own command
+        // and blank message don't break it; Queued's message ends it.
+        let anchor = latest(&db, Who::Name("shining_teh_".into())).await.unwrap();
+        let run = run_around(&db, "c1".into(), anchor, false).await.unwrap();
+        assert_eq!(
+            texts(&run),
+            vec!["Richa!", "dal-X may fly", "for a white guy."]
+        );
+
+        // Replying to the middle of the run takes the whole run, up to the bot's message.
+        let middle = find_by_message_id(&db, "m4".into()).await.unwrap().unwrap();
+        let run = run_around(&db, "c1".into(), middle, true).await.unwrap();
+        assert_eq!(
+            texts(&run),
+            vec!["Richa!", "dal-X may fly", "for a white guy."]
+        );
+
+        // The context is what came before the run.
+        let context = context_before(&db, "c1".into(), run[0].row_id, 2)
             .await
             .unwrap();
-        let texts: Vec<&str> = context.iter().map(|m| m.content.as_str()).collect();
-        // Blank messages are skipped; the bot's messages and commands stay as context.
-        assert_eq!(
-            texts,
-            vec![
-                "Richa! dal-X may fly",
-                "!quote clown",
-                "shining_teh_ meant: ..."
-            ]
-        );
+        assert_eq!(texts(&context), vec!["not him", "what are we watching"]);
+
+        // A long pause separates runs.
+        let anchor = latest(&db, Who::Name("shining|work".into())).await.unwrap();
+        let run = run_around(&db, "c1".into(), anchor, false).await.unwrap();
+        assert_eq!(texts(&run), vec!["SmOT again"]);
         assert!(find_by_message_id(&db, "missing".into())
             .await
             .unwrap()
@@ -755,25 +1015,34 @@ mod tests {
     }
 
     #[test]
-    fn prompt_contains_the_message_context_and_link_titles() {
-        let target = chat("shining_teh_", "https://youtu.be/abc dude");
-        let context = vec![chat("Queued", "anyone remember Space Hulk?")];
+    fn prompt_presents_a_run_as_one_thing_said() {
+        let context = vec![chat("Queued", "anyone remember Space Hulk?", 0)];
         let titles = vec![(
             "https://youtu.be/abc".to_string(),
             "\"Space Hulk OST\" by Amiga".to_string(),
         )];
         let people = vec!["dal-X".to_string(), "Queued".to_string()];
-        let p = build_prompt("PERSONALITY", &target, &context, &titles, &people);
+        let one = [chat("shining_teh_", "https://youtu.be/abc dude", 1)];
+        let p = build_prompt("PERSONALITY", &one, &context, &titles, &people);
         assert!(p.starts_with("PERSONALITY"));
         assert!(p.contains("what shining_teh_ meant"));
         assert!(p.contains("Queued: anyone remember Space Hulk?"));
-        assert!(p.contains("The message from shining_teh_:\nhttps://youtu.be/abc dude"));
-        assert!(p.contains("https://youtu.be/abc is the YouTube video \"Space Hulk OST\" by Amiga"));
+        assert!(p.ends_with(
+            "The message from shining_teh_:\nhttps://youtu.be/abc dude\n\n\
+             What the links in it are:\n\
+             - https://youtu.be/abc is the YouTube video \"Space Hulk OST\" by Amiga"
+        ));
         assert!(p.contains("People recently active in the chat: dal-X, Queued"));
         assert!(p.contains("strokes, seizures"));
         assert!(p.contains("Never invent titles or references"));
-        let bare = build_prompt("P", &target, &[], &[], &[]);
-        assert!(bare.contains("(none available)") && bare.contains("chat: (unknown)"));
+
+        let run = [chat("sh", "Richa!", 1), chat("sh", "dal-X may fly", 2)];
+        let p = build_prompt("P", &run, &[], &[], &[]);
+        assert!(p.ends_with(
+            "sh sent these 2 messages in a row, oldest first. Treat them as one thing \
+             they were saying:\nRicha!\ndal-X may fly"
+        ));
+        assert!(p.contains("(none available)") && p.contains("chat: (unknown)"));
     }
 
     #[test]
@@ -808,18 +1077,21 @@ mod tests {
     }
 
     #[test]
-    fn reply_quotes_the_message_without_reposting_embeds() {
-        let target = chat(
-            "shining_teh_",
-            "look https://example.com/a_b\nsecond line [Image: cat.png | image/png | https://cdn.discordapp.com/x/cat.png]",
-        );
-        let r = format_reply(&target, "He found a cat picture.");
+    fn reply_quotes_the_run_without_reposting_embeds() {
+        let run = [
+            chat("shining_teh_", "look https://example.com/a_b", 1),
+            chat(
+                "shining_teh_",
+                "second\nline [Image: cat.png | image/png | https://cdn.discordapp.com/x/cat.png]",
+                2,
+            ),
+        ];
         assert_eq!(
-            r,
-            "shining\\_teh\\_: \u{201c}look <https://example.com/a_b> second line [Image: cat.png]\u{201d}\n\
+            format_reply(&run, "He found a cat picture."),
+            "shining\\_teh\\_: \u{201c}look <https://example.com/a_b> / second line [Image: cat.png]\u{201d}\n\
              Best guess: He found a cat picture."
         );
-        let long = chat("x", &"y".repeat(1000));
-        assert!(format_reply(&long, "g").chars().count() < 400);
+        let long = [chat("x", &"y".repeat(1000), 1)];
+        assert!(format_reply(&long, "g").chars().count() < 500);
     }
 }
