@@ -844,6 +844,56 @@ impl Bot {
         self.db_manager.add_slogan(http, msg, slogan_text).await
     }
 
+    /// Deliver a response to a message addressed to the bot, which may ask for a
+    /// GIF. Returns the text still to be sent as a normal reply, or `None` once a
+    /// GIF (or the "no GIF found" notice) has been sent. Someone asked the bot
+    /// directly, so it never goes silent and never posts the raw "GIF:" marker.
+    async fn deliver_gif_reply(
+        &self,
+        ctx: &Context,
+        msg: &Message,
+        giphy_client: &giphy::GiphyClient,
+        response: String,
+        alternatives: &[String],
+    ) -> Option<String> {
+        let reply = |content: &str| {
+            CreateMessage::new()
+                .content(content)
+                .reference_message(MessageReference::from(msg))
+        };
+        match giphy_client
+            .resolve_reply(&response, alternatives, true)
+            .await
+        {
+            giphy::GifReply::Text(text) => return Some(text),
+            giphy::GifReply::Gif(url) => {
+                if let Err(e) = msg.channel_id.send_message(&ctx.http, reply(&url)).await {
+                    error!("Error sending GIF reply: {:?}", e);
+                }
+            }
+            giphy::GifReply::TextThenGif { text, url } => {
+                apply_realistic_delay(&text, ctx, msg.channel_id).await;
+                if let Err(e) = msg.channel_id.send_message(&ctx.http, reply(&text)).await {
+                    error!("Error sending text before GIF: {:?}", e);
+                }
+                if let Err(e) = msg.channel_id.say(&ctx.http, &url).await {
+                    error!("Error sending GIF reply: {:?}", e);
+                }
+            }
+            giphy::GifReply::Nothing => {
+                info!("No GIF or text alternative found for a direct request; saying so");
+                if let Err(e) = msg
+                    .channel_id
+                    .send_message(&ctx.http, reply(giphy::NO_GIF_REPLY))
+                    .await
+                {
+                    error!("Error sending no-GIF notice: {:?}", e);
+                }
+            }
+        }
+        None
+    }
+
     // Handle the !quote command
     async fn handle_quote_command(
         &self,
@@ -2058,64 +2108,24 @@ impl Bot {
                     typing_task.abort();
                     match response_result {
                         Ok(Some(response)) => {
-                            // If the selected option is a GIF request with no relevant match,
-                            // use a text alternative rather than a poor GIF (or nothing).
+                            // The model may have asked for a GIF; work down the fallback
+                            // ladder (other GIF options, text, relaxed matching) and send it.
                             let response = match &self.giphy_client {
-                                Some(giphy_client) => {
-                                    giphy_client
-                                        .choose_resolvable(response, &alternatives)
-                                        .await
-                                }
+                                Some(giphy_client) => match self
+                                    .deliver_gif_reply(
+                                        ctx,
+                                        msg,
+                                        giphy_client,
+                                        response,
+                                        &alternatives,
+                                    )
+                                    .await
+                                {
+                                    Some(text) => text,
+                                    None => return Ok(()),
+                                },
                                 None => response,
                             };
-
-                            // Check if the response is a GIF request
-                            if let Some(giphy_client) = &self.giphy_client {
-                                if let Some(gif_url) = giphy_client.try_resolve_gif(&response).await
-                                {
-                                    let message_reference = MessageReference::from(msg);
-                                    let create_message = CreateMessage::new()
-                                        .content(gif_url)
-                                        .reference_message(message_reference);
-                                    if let Err(e) =
-                                        msg.channel_id.send_message(&ctx.http, create_message).await
-                                    {
-                                        error!("Error sending GIF reply: {:?}", e);
-                                    }
-                                    return Ok(());
-                                }
-                                // Also check for embedded GIF (text + GIF: at the end)
-                                if let Some((text, gif_url)) =
-                                    giphy_client.try_resolve_embedded_gif(&response).await
-                                {
-                                    if !text.is_empty() {
-                                        apply_realistic_delay(&text, ctx, msg.channel_id).await;
-                                        let message_reference = MessageReference::from(msg);
-                                        let create_message = CreateMessage::new()
-                                            .content(&text)
-                                            .reference_message(message_reference);
-                                        if let Err(e) = msg
-                                            .channel_id
-                                            .send_message(&ctx.http, create_message)
-                                            .await
-                                        {
-                                            error!("Error sending text before GIF: {:?}", e);
-                                        }
-                                    }
-                                    if let Err(e) = msg.channel_id.say(&ctx.http, &gif_url).await {
-                                        error!("Error sending GIF reply: {:?}", e);
-                                    }
-                                    return Ok(());
-                                }
-
-                                // GIF directive but resolution failed entirely
-                                // (e.g. Giphy unreachable). Never post the raw
-                                // "GIF:" marker as text — suppress it instead.
-                                if giphy::is_gif_directive(&response) {
-                                    info!("GIF directive did not resolve; suppressing raw marker");
-                                    return Ok(());
-                                }
-                            }
 
                             // Apply realistic typing delay based on response length
                             apply_realistic_delay(&response, ctx, msg.channel_id).await;
@@ -2949,63 +2959,24 @@ Keep it extremely brief and natural, as if you're just briefly pondering the con
                                 return Ok(());
                             }
 
-                            // If the selected option is a GIF request with no relevant match,
-                            // use a text alternative rather than a poor GIF (or nothing).
+                            // The model may have asked for a GIF; work down the fallback
+                            // ladder (other GIF options, text, relaxed matching) and send it.
                             let response = match &self.giphy_client {
-                                Some(giphy_client) => {
-                                    giphy_client
-                                        .choose_resolvable(response, &alternatives)
-                                        .await
-                                }
+                                Some(giphy_client) => match self
+                                    .deliver_gif_reply(
+                                        ctx,
+                                        msg,
+                                        giphy_client,
+                                        response,
+                                        &alternatives,
+                                    )
+                                    .await
+                                {
+                                    Some(text) => text,
+                                    None => return Ok(()),
+                                },
                                 None => response,
                             };
-
-                            // Check for GIF resolution
-                            if let Some(giphy_client) = &self.giphy_client {
-                                if let Some(gif_url) = giphy_client.try_resolve_gif(&response).await
-                                {
-                                    let message_reference = MessageReference::from(msg);
-                                    let create_message = CreateMessage::new()
-                                        .content(gif_url)
-                                        .reference_message(message_reference);
-                                    if let Err(e) =
-                                        msg.channel_id.send_message(&ctx.http, create_message).await
-                                    {
-                                        error!("Error sending GIF reply: {:?}", e);
-                                    }
-                                    return Ok(());
-                                }
-                                if let Some((text, gif_url)) =
-                                    giphy_client.try_resolve_embedded_gif(&response).await
-                                {
-                                    if !text.is_empty() {
-                                        apply_realistic_delay(&text, ctx, msg.channel_id).await;
-                                        let message_reference = MessageReference::from(msg);
-                                        let create_message = CreateMessage::new()
-                                            .content(&text)
-                                            .reference_message(message_reference);
-                                        if let Err(e) = msg
-                                            .channel_id
-                                            .send_message(&ctx.http, create_message)
-                                            .await
-                                        {
-                                            error!("Error sending text before GIF: {:?}", e);
-                                        }
-                                    }
-                                    if let Err(e) = msg.channel_id.say(&ctx.http, &gif_url).await {
-                                        error!("Error sending GIF reply: {:?}", e);
-                                    }
-                                    return Ok(());
-                                }
-
-                                // GIF directive but resolution failed entirely
-                                // (e.g. Giphy unreachable). Never post the raw
-                                // "GIF:" marker as text — suppress it instead.
-                                if giphy::is_gif_directive(&response) {
-                                    info!("GIF directive did not resolve; suppressing raw marker");
-                                    return Ok(());
-                                }
-                            }
 
                             // Apply realistic typing delay based on response length
                             apply_realistic_delay(&response, ctx, msg.channel_id).await;

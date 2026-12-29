@@ -414,6 +414,23 @@ The bot can occasionally respond with a reaction GIF instead of text when it det
 
 If no key is configured, the bot will never use GIF responses.
 
+### How a GIF is chosen
+
+The model suggests several reply options, some of them GIF searches (`GIF: facepalm`).
+Giphy ranks by hidden tags, while the bot judges relevance from each result's title, so a
+good GIF can have a title that shares only a word with the search. When someone talks to
+the bot directly it works down this list until something is usable:
+
+1. The chosen GIF search, requiring most of its keywords in the title.
+2. Each of the model's other GIF searches, the same way.
+3. A text option from the model, if it offered one.
+4. The chosen GIF search again, then the others, accepting any result whose title shares
+   at least one keyword.
+5. A short "couldn't find a GIF" reply, so a direct request is never left unanswered.
+
+Spontaneous interjections stop after step 1: with nothing good to post they stay silent
+rather than guess.
+
 ## Image Generation
 
 The bot supports AI-powered image generation via the `!imagine [text]` command. It uses a multi-provider approach with automatic fallback (ordering based on live quality testing):

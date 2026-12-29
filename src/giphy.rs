@@ -53,7 +53,11 @@ impl GiphyClient {
     /// when nothing relevant is found: a missing GIF is better than a random
     /// one, and callers can fall back to a text response.
     pub async fn search_gif(&self, query: &str) -> Result<Option<String>> {
-        let memo_key = query.trim().to_lowercase();
+        self.search_gif_matching(query, Match::Strict).await
+    }
+
+    async fn search_gif_matching(&self, query: &str, mode: Match) -> Result<Option<String>> {
+        let memo_key = memo_key(query, mode);
         if let Some(cached) = self.memo_get(&memo_key) {
             return Ok(cached);
         }
@@ -65,7 +69,7 @@ impl GiphyClient {
             info!("Searching Giphy for GIF: {}", term);
             match self.fetch_candidates(&term).await {
                 Ok(candidates) => {
-                    if let Some((candidate, matched)) = best_candidate(&wanted, candidates) {
+                    if let Some((candidate, matched)) = best_candidate(&wanted, candidates, mode) {
                         info!(
                             "Found GIF for '{}' (matched {}/{} keywords, title: {:?}): {}",
                             term,
@@ -77,7 +81,10 @@ impl GiphyClient {
                         self.memo_put(memo_key, Some(candidate.url.clone()));
                         return Ok(Some(candidate.url));
                     }
-                    info!("No sufficiently relevant GIF among results for '{}'", term);
+                    info!(
+                        "No sufficiently relevant GIF among results for '{}' ({:?} match)",
+                        term, mode
+                    );
                 }
                 Err(e) => {
                     // Network/API error: log and try the next term.
@@ -203,31 +210,118 @@ impl GiphyClient {
         }
     }
 
-    /// Return `selected` if it can be sent as-is: either it isn't a GIF
-    /// request, or its GIF request resolves to a relevant GIF. Otherwise return
-    /// the first text alternative, so a GIF with no good match becomes a normal
-    /// reply instead of a bad GIF or silence. If there is no usable
-    /// alternative, `selected` is returned unchanged.
-    pub async fn choose_resolvable(&self, selected: String, alternatives: &[String]) -> String {
+    /// Resolve one model option that may contain a GIF request, using `mode`.
+    /// Returns `None` if it isn't a GIF request or no GIF matched.
+    async fn resolve_option(&self, option: &str, mode: Match) -> Option<GifReply> {
+        let trimmed = option.trim();
+        let (text, directive) = match trimmed.find("GIF:") {
+            Some(pos) => (trimmed[..pos].trim(), &trimmed[pos..]),
+            None => return None,
+        };
+        let search_term = strip_gif_prefixes(directive);
+        if search_term.is_empty() {
+            return None;
+        }
+        match self.search_gif_matching(&search_term, mode).await {
+            Ok(Some(url)) if text.is_empty() => {
+                info!("GIF resolved ({:?}): {} -> {}", mode, search_term, url);
+                Some(GifReply::Gif(url))
+            }
+            Ok(Some(url)) => {
+                info!(
+                    "Embedded GIF resolved ({:?}): {} -> {}",
+                    mode, search_term, url
+                );
+                Some(GifReply::TextThenGif {
+                    text: text.to_string(),
+                    url,
+                })
+            }
+            Ok(None) => None,
+            Err(e) => {
+                error!("Error searching for GIF '{}': {:?}", search_term, e);
+                None
+            }
+        }
+    }
+
+    /// Decide what to send for the model's chosen response, which may ask for a
+    /// GIF, given the other options it offered. Works down a ladder until
+    /// something usable turns up:
+    ///
+    /// 1. the chosen GIF search, requiring most keywords in the GIF's title;
+    /// 2. each of the model's other GIF searches, the same way;
+    /// 3. a plain-text option from the model;
+    /// 4. if `relaxed`, the GIF searches again accepting any one-keyword title match.
+    ///
+    /// Step 4 is for requests addressed to the bot, where something beats nothing;
+    /// spontaneous interjections pass `false` and stay silent rather than guess.
+    /// A response that doesn't ask for a GIF is returned as [`GifReply::Text`].
+    pub async fn resolve_reply(
+        &self,
+        selected: &str,
+        alternatives: &[String],
+        relaxed: bool,
+    ) -> GifReply {
         if !selected.contains("GIF:") {
-            return selected;
+            return GifReply::Text(selected.to_string());
         }
-        // Resolution is memoized, so the caller resolving it again is cheap.
-        if self.try_resolve_gif(&selected).await.is_some()
-            || self.try_resolve_embedded_gif(&selected).await.is_some()
-        {
-            return selected;
+
+        // Every GIF the model suggested, the one it chose first.
+        let mut options: Vec<&str> = vec![selected];
+        for alt in alternatives {
+            if alt.contains("GIF:") && !options.contains(&alt.as_str()) {
+                options.push(alt);
+            }
         }
-        match alternatives
+
+        for option in &options {
+            if let Some(reply) = self.resolve_option(option, Match::Strict).await {
+                return reply;
+            }
+        }
+        if let Some(text) = alternatives
             .iter()
             .find(|alt| !alt.contains("GIF:") && !alt.trim().is_empty())
         {
-            Some(alt) => {
-                info!("GIF request had no relevant match; using a text alternative instead");
-                alt.clone()
-            }
-            None => selected,
+            info!("No relevant GIF for any option; using a text alternative instead");
+            return GifReply::Text(text.clone());
         }
+        if relaxed {
+            for option in &options {
+                if let Some(reply) = self.resolve_option(option, Match::Relaxed).await {
+                    return reply;
+                }
+            }
+        }
+        info!("No GIF or text alternative available for {:?}", selected);
+        GifReply::Nothing
+    }
+}
+
+/// What to send for a response that may have asked for a GIF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GifReply {
+    /// Just this GIF.
+    Gif(String),
+    /// A line of text, then the GIF.
+    TextThenGif { text: String, url: String },
+    /// An ordinary text reply (no GIF was wanted, or none could be found).
+    Text(String),
+    /// Nothing usable. The raw "GIF:" marker must never be posted.
+    Nothing,
+}
+
+/// Sent when someone asked the bot directly and no GIF could be found.
+pub const NO_GIF_REPLY: &str =
+    "I dug through the GIF archives and found nothing worth posting. Try different words?";
+
+/// Memo key for a query. Strict lookups use the bare lowercased query.
+fn memo_key(query: &str, mode: Match) -> String {
+    let key = query.trim().to_lowercase();
+    match mode {
+        Match::Strict => key,
+        Match::Relaxed => format!("relaxed: {key}"),
     }
 }
 
@@ -281,13 +375,24 @@ fn stem(word: &str) -> String {
     out
 }
 
-/// How many keywords a GIF's title must match to count as relevant: all of
-/// them for short queries, about half for longer ones.
-fn required_matches(keyword_count: usize) -> usize {
-    if keyword_count <= 2 {
-        keyword_count
-    } else {
-        keyword_count.div_ceil(2)
+/// How closely a GIF's title must match the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Match {
+    /// Most of the request's keywords (see [`required_matches`]).
+    Strict,
+    /// Any one keyword. Giphy ranks by hidden tags, so a good reaction GIF
+    /// often has a title that shares only a word or two with the request
+    /// ("Tired Give Up GIF" for "throwing hands up").
+    Relaxed,
+}
+
+/// How many keywords a GIF's title must match to count as relevant. Strict:
+/// all of them for short queries, about half for longer ones. Relaxed: one.
+fn required_matches(keyword_count: usize, mode: Match) -> usize {
+    match mode {
+        Match::Relaxed => keyword_count.min(1),
+        Match::Strict if keyword_count <= 2 => keyword_count,
+        Match::Strict => keyword_count.div_ceil(2),
     }
 }
 
@@ -306,8 +411,9 @@ fn score(keyword_stems: &[String], candidate: &GifCandidate) -> usize {
 fn best_candidate(
     wanted: &[String],
     candidates: Vec<GifCandidate>,
+    mode: Match,
 ) -> Option<(GifCandidate, usize)> {
-    let needed = required_matches(wanted.len());
+    let needed = required_matches(wanted.len(), mode);
     let wanted_stems: Vec<String> = wanted.iter().map(|w| stem(w)).collect();
 
     let mut best: Option<(GifCandidate, usize)> = None;
@@ -433,12 +539,17 @@ mod tests {
 
     #[test]
     fn required_matches_scales_with_query_length() {
-        assert_eq!(required_matches(0), 0);
-        assert_eq!(required_matches(1), 1);
-        assert_eq!(required_matches(2), 2);
-        assert_eq!(required_matches(3), 2);
-        assert_eq!(required_matches(4), 2);
-        assert_eq!(required_matches(5), 3);
+        let strict = |n| required_matches(n, Match::Strict);
+        assert_eq!(strict(0), 0);
+        assert_eq!(strict(1), 1);
+        assert_eq!(strict(2), 2);
+        assert_eq!(strict(3), 2);
+        assert_eq!(strict(4), 2);
+        assert_eq!(strict(5), 3);
+        // Relaxed needs a single keyword however long the query is.
+        assert_eq!(required_matches(0, Match::Relaxed), 0);
+        assert_eq!(required_matches(1, Match::Relaxed), 1);
+        assert_eq!(required_matches(6, Match::Relaxed), 1);
     }
 
     #[test]
@@ -464,7 +575,7 @@ mod tests {
         // be accepted just for ranking first.
         let wanted = keywords("Sandra Bullock spinning in space");
         let results = vec![candidate("Cat Dancing GIF"), candidate("Mind Blown GIF")];
-        assert!(best_candidate(&wanted, results).is_none());
+        assert!(best_candidate(&wanted, results, Match::Strict).is_none());
     }
 
     #[test]
@@ -475,7 +586,7 @@ mod tests {
             candidate("Sandra Bullock GIF"),
             candidate("Sandra Bullock Spinning In Space GIF"),
         ];
-        let (best, matched) = best_candidate(&wanted, results).unwrap();
+        let (best, matched) = best_candidate(&wanted, results, Match::Strict).unwrap();
         assert_eq!(best.title, "Sandra Bullock Spinning In Space GIF");
         assert_eq!(matched, 4);
     }
@@ -484,14 +595,16 @@ mod tests {
     fn ties_go_to_giphys_own_ranking() {
         let wanted = keywords("mind blown");
         let results = vec![candidate("Mind Blown GIF"), candidate("Blown Mind Wow GIF")];
-        let (best, _) = best_candidate(&wanted, results).unwrap();
+        let (best, _) = best_candidate(&wanted, results, Match::Strict).unwrap();
         assert_eq!(best.title, "Mind Blown GIF");
     }
 
     #[test]
     fn short_queries_require_every_keyword() {
         let wanted = keywords("mind blown");
-        assert!(best_candidate(&wanted, vec![candidate("Blown Away GIF")]).is_none());
+        assert!(
+            best_candidate(&wanted, vec![candidate("Blown Away GIF")], Match::Strict).is_none()
+        );
     }
 
     #[test]
@@ -512,54 +625,158 @@ mod tests {
         assert!(parse_candidates(&serde_json::json!({"meta": {}})).is_empty());
     }
 
+    /// A client whose lookups are all answered from the memo (no network).
+    fn offline_client(known: &[(&str, Match, Option<&str>)]) -> GiphyClient {
+        let client = GiphyClient::new("test-key".to_string());
+        for (query, mode, url) in known {
+            client.memo_put(memo_key(query, *mode), url.map(String::from));
+        }
+        client
+    }
+
+    const URL_A: &str = "https://media.giphy.com/a.gif";
+    const URL_B: &str = "https://media.giphy.com/b.gif";
+
     #[tokio::test]
     async fn non_gif_responses_pass_through_untouched() {
-        let client = GiphyClient::new("test-key".to_string());
-        let chosen = client
-            .choose_resolvable("Just a text reply".to_string(), &["other".to_string()])
+        let client = offline_client(&[]);
+        let reply = client
+            .resolve_reply("Just a text reply", &["other".to_string()], true)
             .await;
-        assert_eq!(chosen, "Just a text reply");
+        assert_eq!(reply, GifReply::Text("Just a text reply".into()));
     }
 
     #[tokio::test]
-    async fn unresolvable_gif_falls_back_to_first_text_alternative() {
-        let client = GiphyClient::new("test-key".to_string());
-        // Pre-seed a known miss so no network is needed.
-        client.memo_put("sandra bullock spinning in space".to_string(), None);
-
-        let chosen = client
-            .choose_resolvable(
-                "GIF: Sandra Bullock spinning in space".to_string(),
-                &[
-                    "GIF: another gif".to_string(),
-                    "A text reply".to_string(),
-                    "A second text reply".to_string(),
-                ],
-            )
+    async fn a_resolvable_gif_is_sent_as_is() {
+        let client = offline_client(&[("mind blown", Match::Strict, Some(URL_A))]);
+        let reply = client
+            .resolve_reply("GIF: mind blown", &["A text reply".to_string()], true)
             .await;
-        assert_eq!(chosen, "A text reply");
+        assert_eq!(reply, GifReply::Gif(URL_A.into()));
     }
 
     #[tokio::test]
-    async fn unresolvable_gif_with_no_text_alternative_is_left_for_caller() {
-        let client = GiphyClient::new("test-key".to_string());
-        client.memo_put("nothing matches".to_string(), None);
-        let chosen = client
-            .choose_resolvable("GIF: nothing matches".to_string(), &[])
+    async fn another_gif_option_rescues_an_unresolvable_choice() {
+        // The reported failure: the chosen search found nothing, but the model's
+        // other GIF options were fine and used to be ignored.
+        let client = offline_client(&[
+            ("throwing hands up", Match::Strict, None),
+            ("facepalm", Match::Strict, Some(URL_B)),
+        ]);
+        let options = vec![
+            "GIF: confused blinking".to_string(),
+            "GIF: throwing hands up".to_string(),
+            "GIF: facepalm".to_string(),
+        ];
+        // "confused blinking" is tried first among the alternatives but also misses.
+        let client = {
+            client.memo_put(memo_key("confused blinking", Match::Strict), None);
+            client
+        };
+        let reply = client
+            .resolve_reply("GIF: throwing hands up", &options, false)
             .await;
-        assert_eq!(chosen, "GIF: nothing matches");
+        assert_eq!(reply, GifReply::Gif(URL_B.into()));
     }
 
     #[tokio::test]
-    async fn resolvable_gif_is_kept() {
-        let client = GiphyClient::new("test-key".to_string());
-        client.memo_put(
-            "mind blown".to_string(),
-            Some("https://media.giphy.com/mind.gif".to_string()),
+    async fn text_alternative_beats_a_relaxed_gif() {
+        let client = offline_client(&[
+            ("sandra bullock", Match::Strict, None),
+            ("sandra bullock", Match::Relaxed, Some(URL_A)),
+        ]);
+        let options = vec![
+            "GIF: sandra bullock".to_string(),
+            "A text reply".to_string(),
+        ];
+        let reply = client
+            .resolve_reply("GIF: sandra bullock", &options, true)
+            .await;
+        assert_eq!(reply, GifReply::Text("A text reply".into()));
+    }
+
+    #[tokio::test]
+    async fn relaxed_matching_is_the_last_resort_and_only_when_asked() {
+        let client = offline_client(&[
+            ("throwing hands up", Match::Strict, None),
+            ("throwing hands up", Match::Relaxed, Some(URL_A)),
+        ]);
+        let options = vec!["GIF: throwing hands up".to_string()];
+        let strict_only = client
+            .resolve_reply("GIF: throwing hands up", &options, false)
+            .await;
+        assert_eq!(strict_only, GifReply::Nothing);
+        let relaxed = client
+            .resolve_reply("GIF: throwing hands up", &options, true)
+            .await;
+        assert_eq!(relaxed, GifReply::Gif(URL_A.into()));
+    }
+
+    #[tokio::test]
+    async fn gif_text_embedded_in_a_reply_is_split_out() {
+        let client = offline_client(&[("facepalm", Match::Strict, Some(URL_A))]);
+        let reply = client
+            .resolve_reply("Well, that happened. GIF: facepalm", &[], false)
+            .await;
+        assert_eq!(
+            reply,
+            GifReply::TextThenGif {
+                text: "Well, that happened.".into(),
+                url: URL_A.into()
+            }
         );
-        let chosen = client
-            .choose_resolvable("GIF: mind blown".to_string(), &["A text reply".to_string()])
-            .await;
-        assert_eq!(chosen, "GIF: mind blown");
+    }
+
+    #[tokio::test]
+    async fn nothing_usable_never_leaks_the_raw_marker() {
+        let client = offline_client(&[
+            ("nothing matches", Match::Strict, None),
+            ("nothing matches", Match::Relaxed, None),
+        ]);
+        for relaxed in [false, true] {
+            let reply = client
+                .resolve_reply("GIF: nothing matches", &[], relaxed)
+                .await;
+            assert_eq!(reply, GifReply::Nothing);
+        }
+        // An empty search term is nothing to look up, not an error.
+        let reply = client.resolve_reply("GIF:", &[], true).await;
+        assert_eq!(reply, GifReply::Nothing);
+    }
+
+    #[test]
+    fn relaxed_accepts_a_one_word_title_match_that_strict_rejects() {
+        // Real Giphy results for "throwing hands up": good reactions whose
+        // titles share only a word with the request.
+        let wanted = keywords("throwing hands up");
+        let results = || {
+            vec![
+                candidate("Fox Tv What GIF by Paradise Hotel"),
+                candidate("Oh Come On Season 2 GIF by The Office"),
+                candidate("Tired Give Up GIF by Bounce"),
+            ]
+        };
+        assert!(best_candidate(&wanted, results(), Match::Strict).is_none());
+        let (best, matched) = best_candidate(&wanted, results(), Match::Relaxed).unwrap();
+        assert_eq!(
+            (best.title.as_str(), matched),
+            ("Tired Give Up GIF by Bounce", 1)
+        );
+    }
+
+    #[test]
+    fn relaxed_still_rejects_results_that_share_nothing() {
+        let wanted = keywords("Sandra Bullock spinning in space");
+        let results = vec![candidate("Cat Dancing GIF"), candidate("Mind Blown GIF")];
+        assert!(best_candidate(&wanted, results, Match::Relaxed).is_none());
+    }
+
+    #[test]
+    fn strict_and_relaxed_lookups_are_remembered_separately() {
+        assert_eq!(memo_key("  Facepalm ", Match::Strict), "facepalm");
+        assert_ne!(
+            memo_key("facepalm", Match::Strict),
+            memo_key("facepalm", Match::Relaxed)
+        );
     }
 }
