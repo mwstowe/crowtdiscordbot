@@ -7,6 +7,10 @@ use tracing::{error, info};
 /// trusting Giphy's top hit, which is often unrelated for specific queries.
 const RESULTS_PER_SEARCH: usize = 5;
 
+/// The MST3K pool is small and searched by show or channel name plus a mood, so
+/// look at more results per search before judging them.
+const MST3K_RESULTS_PER_SEARCH: usize = 25;
+
 /// Resolved queries remembered (including "no match"), so resolving the same
 /// directive more than once doesn't repeat network requests.
 const MEMO_CAPACITY: usize = 32;
@@ -57,19 +61,59 @@ impl GiphyClient {
     }
 
     async fn search_gif_matching(&self, query: &str, mode: Match) -> Result<Option<String>> {
-        let memo_key = memo_key(query, mode);
+        let pool = Pool::Regular(mode);
+        self.lookup(
+            memo_key(query, pool),
+            &keywords(query),
+            Self::search_terms(query),
+            mode,
+            RESULTS_PER_SEARCH,
+        )
+        .await
+    }
+
+    /// Search for an MST3K-themed GIF matching a mood or reaction ("confused").
+    ///
+    /// Giphy has no MST3K channel, but a search for the show name finds its GIFs
+    /// and RiffTrax (made by the MST3K cast, with the same old-movie footage)
+    /// has an official channel searchable as `@rifftrax`. The mood is searched
+    /// alongside each, and a GIF is accepted only if its *title* matches the
+    /// mood, so the show name alone never makes something relevant.
+    pub async fn search_mst3k_gif(&self, query: &str) -> Result<Option<String>> {
+        let wanted = keywords(query);
+        if wanted.is_empty() {
+            return Ok(None);
+        }
+        self.lookup(
+            memo_key(query, Pool::Mst3k),
+            &wanted,
+            mst3k_search_terms(&wanted),
+            Match::Strict,
+            MST3K_RESULTS_PER_SEARCH,
+        )
+        .await
+    }
+
+    /// Try each search term in turn and return the first relevant GIF.
+    async fn lookup(
+        &self,
+        memo_key: String,
+        wanted: &[String],
+        terms: Vec<String>,
+        mode: Match,
+        limit: usize,
+    ) -> Result<Option<String>> {
         if let Some(cached) = self.memo_get(&memo_key) {
             return Ok(cached);
         }
 
-        let wanted = keywords(query);
         let mut had_error = false;
 
-        for term in Self::search_terms(query) {
+        for term in terms {
             info!("Searching Giphy for GIF: {}", term);
-            match self.fetch_candidates(&term).await {
+            match self.fetch_candidates(&term, limit).await {
                 Ok(candidates) => {
-                    if let Some((candidate, matched)) = best_candidate(&wanted, candidates, mode) {
+                    if let Some((candidate, matched)) = best_candidate(wanted, candidates, mode) {
                         info!(
                             "Found GIF for '{}' (matched {}/{} keywords, title: {:?}): {}",
                             term,
@@ -94,7 +138,7 @@ impl GiphyClient {
             }
         }
 
-        info!("No relevant GIF found for '{}'", query);
+        info!("No relevant GIF found for '{}'", wanted.join(" "));
         // Don't remember a miss that might just have been a transient failure.
         if !had_error {
             self.memo_put(memo_key, None);
@@ -141,12 +185,12 @@ impl GiphyClient {
     }
 
     /// Fetch a batch of results for an exact query.
-    async fn fetch_candidates(&self, query: &str) -> Result<Vec<GifCandidate>> {
+    async fn fetch_candidates(&self, query: &str, limit: usize) -> Result<Vec<GifCandidate>> {
         let url = format!(
             "https://api.giphy.com/v1/gifs/search?api_key={}&q={}&limit={}&rating=pg-13",
             self.api_key,
             urlencoding::encode(query),
-            RESULTS_PER_SEARCH,
+            limit,
         );
 
         let response = self.http_client.get(&url).send().await?;
@@ -212,7 +256,7 @@ impl GiphyClient {
 
     /// Resolve one model option that may contain a GIF request, using `mode`.
     /// Returns `None` if it isn't a GIF request or no GIF matched.
-    async fn resolve_option(&self, option: &str, mode: Match) -> Option<GifReply> {
+    async fn resolve_option(&self, option: &str, pool: Pool) -> Option<GifReply> {
         let trimmed = option.trim();
         let (text, directive) = match trimmed.find("GIF:") {
             Some(pos) => (trimmed[..pos].trim(), &trimmed[pos..]),
@@ -222,15 +266,19 @@ impl GiphyClient {
         if search_term.is_empty() {
             return None;
         }
-        match self.search_gif_matching(&search_term, mode).await {
+        let found = match pool {
+            Pool::Regular(mode) => self.search_gif_matching(&search_term, mode).await,
+            Pool::Mst3k => self.search_mst3k_gif(&search_term).await,
+        };
+        match found {
             Ok(Some(url)) if text.is_empty() => {
-                info!("GIF resolved ({:?}): {} -> {}", mode, search_term, url);
+                info!("GIF resolved ({:?}): {} -> {}", pool, search_term, url);
                 Some(GifReply::Gif(url))
             }
             Ok(Some(url)) => {
                 info!(
                     "Embedded GIF resolved ({:?}): {} -> {}",
-                    mode, search_term, url
+                    pool, search_term, url
                 );
                 Some(GifReply::TextThenGif {
                     text: text.to_string(),
@@ -251,12 +299,14 @@ impl GiphyClient {
     ///
     /// 1. the chosen GIF search, requiring most keywords in the GIF's title;
     /// 2. each of the model's other GIF searches, the same way;
-    /// 3. a plain-text option from the model;
-    /// 4. if `relaxed`, the GIF searches again accepting any one-keyword title match.
+    /// 3. an MST3K or RiffTrax GIF whose title matches one of those searches;
+    /// 4. a plain-text option from the model;
+    /// 5. if `relaxed`, the GIF searches again accepting any one-keyword title match.
     ///
-    /// Step 4 is for requests addressed to the bot, where something beats nothing;
-    /// spontaneous interjections pass `false` and stay silent rather than guess.
-    /// A response that doesn't ask for a GIF is returned as [`GifReply::Text`].
+    /// Steps 3 and 5 are for requests addressed to the bot, where something beats
+    /// nothing; spontaneous interjections stop after step 2 and stay silent
+    /// rather than guess. A response that doesn't ask for a GIF is returned as
+    /// [`GifReply::Text`].
     pub async fn resolve_reply(
         &self,
         selected: &str,
@@ -276,8 +326,18 @@ impl GiphyClient {
         }
 
         for option in &options {
-            if let Some(reply) = self.resolve_option(option, Match::Strict).await {
+            if let Some(reply) = self
+                .resolve_option(option, Pool::Regular(Match::Strict))
+                .await
+            {
                 return reply;
+            }
+        }
+        if relaxed {
+            for option in &options {
+                if let Some(reply) = self.resolve_option(option, Pool::Mst3k).await {
+                    return reply;
+                }
             }
         }
         if let Some(text) = alternatives
@@ -289,7 +349,10 @@ impl GiphyClient {
         }
         if relaxed {
             for option in &options {
-                if let Some(reply) = self.resolve_option(option, Match::Relaxed).await {
+                if let Some(reply) = self
+                    .resolve_option(option, Pool::Regular(Match::Relaxed))
+                    .await
+                {
                     return reply;
                 }
             }
@@ -316,13 +379,30 @@ pub enum GifReply {
 pub const NO_GIF_REPLY: &str =
     "I dug through the GIF archives and found nothing worth posting. Try different words?";
 
-/// Memo key for a query. Strict lookups use the bare lowercased query.
-fn memo_key(query: &str, mode: Match) -> String {
+/// Where a GIF search looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pool {
+    /// Giphy generally, matched as `Match` describes.
+    Regular(Match),
+    /// MST3K and RiffTrax GIFs only (see [`GiphyClient::search_mst3k_gif`]).
+    Mst3k,
+}
+
+/// Memo key for a query. Strict regular lookups use the bare lowercased query.
+fn memo_key(query: &str, pool: Pool) -> String {
     let key = query.trim().to_lowercase();
-    match mode {
-        Match::Strict => key,
-        Match::Relaxed => format!("relaxed: {key}"),
+    match pool {
+        Pool::Regular(Match::Strict) => key,
+        Pool::Regular(Match::Relaxed) => format!("relaxed: {key}"),
+        Pool::Mst3k => format!("mst3k: {key}"),
     }
+}
+
+/// Searches for a mood within the MST3K pool: the show name, then the RiffTrax
+/// channel (`@rifftrax` limits a Giphy search to that channel).
+fn mst3k_search_terms(wanted: &[String]) -> Vec<String> {
+    let mood = wanted.join(" ");
+    vec![format!("mst3k {mood}"), format!("@rifftrax {mood}")]
 }
 
 /// Lowercased alphanumeric words of a string.
@@ -626,14 +706,16 @@ mod tests {
     }
 
     /// A client whose lookups are all answered from the memo (no network).
-    fn offline_client(known: &[(&str, Match, Option<&str>)]) -> GiphyClient {
+    fn offline_client(known: &[(&str, Pool, Option<&str>)]) -> GiphyClient {
         let client = GiphyClient::new("test-key".to_string());
-        for (query, mode, url) in known {
-            client.memo_put(memo_key(query, *mode), url.map(String::from));
+        for (query, pool, url) in known {
+            client.memo_put(memo_key(query, *pool), url.map(String::from));
         }
         client
     }
 
+    const STRICT: Pool = Pool::Regular(Match::Strict);
+    const RELAXED: Pool = Pool::Regular(Match::Relaxed);
     const URL_A: &str = "https://media.giphy.com/a.gif";
     const URL_B: &str = "https://media.giphy.com/b.gif";
 
@@ -648,7 +730,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_resolvable_gif_is_sent_as_is() {
-        let client = offline_client(&[("mind blown", Match::Strict, Some(URL_A))]);
+        let client = offline_client(&[("mind blown", STRICT, Some(URL_A))]);
         let reply = client
             .resolve_reply("GIF: mind blown", &["A text reply".to_string()], true)
             .await;
@@ -660,8 +742,8 @@ mod tests {
         // The reported failure: the chosen search found nothing, but the model's
         // other GIF options were fine and used to be ignored.
         let client = offline_client(&[
-            ("throwing hands up", Match::Strict, None),
-            ("facepalm", Match::Strict, Some(URL_B)),
+            ("throwing hands up", STRICT, None),
+            ("facepalm", STRICT, Some(URL_B)),
         ]);
         let options = vec![
             "GIF: confused blinking".to_string(),
@@ -670,7 +752,7 @@ mod tests {
         ];
         // "confused blinking" is tried first among the alternatives but also misses.
         let client = {
-            client.memo_put(memo_key("confused blinking", Match::Strict), None);
+            client.memo_put(memo_key("confused blinking", STRICT), None);
             client
         };
         let reply = client
@@ -682,8 +764,9 @@ mod tests {
     #[tokio::test]
     async fn text_alternative_beats_a_relaxed_gif() {
         let client = offline_client(&[
-            ("sandra bullock", Match::Strict, None),
-            ("sandra bullock", Match::Relaxed, Some(URL_A)),
+            ("sandra bullock", STRICT, None),
+            ("sandra bullock", Pool::Mst3k, None),
+            ("sandra bullock", RELAXED, Some(URL_A)),
         ]);
         let options = vec![
             "GIF: sandra bullock".to_string(),
@@ -698,8 +781,9 @@ mod tests {
     #[tokio::test]
     async fn relaxed_matching_is_the_last_resort_and_only_when_asked() {
         let client = offline_client(&[
-            ("throwing hands up", Match::Strict, None),
-            ("throwing hands up", Match::Relaxed, Some(URL_A)),
+            ("throwing hands up", STRICT, None),
+            ("throwing hands up", Pool::Mst3k, None),
+            ("throwing hands up", RELAXED, Some(URL_A)),
         ]);
         let options = vec!["GIF: throwing hands up".to_string()];
         let strict_only = client
@@ -714,7 +798,7 @@ mod tests {
 
     #[tokio::test]
     async fn gif_text_embedded_in_a_reply_is_split_out() {
-        let client = offline_client(&[("facepalm", Match::Strict, Some(URL_A))]);
+        let client = offline_client(&[("facepalm", STRICT, Some(URL_A))]);
         let reply = client
             .resolve_reply("Well, that happened. GIF: facepalm", &[], false)
             .await;
@@ -730,8 +814,9 @@ mod tests {
     #[tokio::test]
     async fn nothing_usable_never_leaks_the_raw_marker() {
         let client = offline_client(&[
-            ("nothing matches", Match::Strict, None),
-            ("nothing matches", Match::Relaxed, None),
+            ("nothing matches", STRICT, None),
+            ("nothing matches", Pool::Mst3k, None),
+            ("nothing matches", RELAXED, None),
         ]);
         for relaxed in [false, true] {
             let reply = client
@@ -773,10 +858,100 @@ mod tests {
 
     #[test]
     fn strict_and_relaxed_lookups_are_remembered_separately() {
-        assert_eq!(memo_key("  Facepalm ", Match::Strict), "facepalm");
+        assert_eq!(memo_key("  Facepalm ", STRICT), "facepalm");
+        assert_ne!(memo_key("facepalm", STRICT), memo_key("facepalm", RELAXED));
         assert_ne!(
-            memo_key("facepalm", Match::Strict),
-            memo_key("facepalm", Match::Relaxed)
+            memo_key("facepalm", STRICT),
+            memo_key("facepalm", Pool::Mst3k)
         );
+    }
+
+    #[tokio::test]
+    async fn mst3k_gif_is_used_after_the_regular_search_fails() {
+        let client = offline_client(&[
+            ("confused blinking", STRICT, None),
+            ("confused blinking", Pool::Mst3k, Some(URL_B)),
+        ]);
+        let options = vec![
+            "GIF: confused blinking".to_string(),
+            "A text reply".to_string(),
+        ];
+        // For a direct request it beats the text alternative...
+        let reply = client
+            .resolve_reply("GIF: confused blinking", &options, true)
+            .await;
+        assert_eq!(reply, GifReply::Gif(URL_B.into()));
+        // ...but spontaneous interjections never use it.
+        let reply = client
+            .resolve_reply("GIF: confused blinking", &options, false)
+            .await;
+        assert_eq!(reply, GifReply::Text("A text reply".into()));
+    }
+
+    #[tokio::test]
+    async fn a_regular_match_beats_the_mst3k_pool() {
+        // The MST3K lookup isn't seeded, so consulting it would hit the network.
+        let client = offline_client(&[("facepalm", STRICT, Some(URL_A))]);
+        let reply = client.resolve_reply("GIF: facepalm", &[], true).await;
+        assert_eq!(reply, GifReply::Gif(URL_A.into()));
+    }
+
+    #[tokio::test]
+    async fn mst3k_pool_is_tried_for_every_option_before_text() {
+        let client = offline_client(&[
+            ("sandra bullock", STRICT, None),
+            ("sandra bullock", Pool::Mst3k, None),
+            ("awkward", STRICT, None),
+            ("awkward", Pool::Mst3k, Some(URL_B)),
+        ]);
+        let options = vec![
+            "GIF: sandra bullock".to_string(),
+            "GIF: awkward".to_string(),
+            "A text reply".to_string(),
+        ];
+        let reply = client
+            .resolve_reply("GIF: sandra bullock", &options, true)
+            .await;
+        assert_eq!(reply, GifReply::Gif(URL_B.into()));
+    }
+
+    #[test]
+    fn mst3k_searches_pair_the_mood_with_the_show_and_the_riffs_channel() {
+        let wanted = keywords("really confused look");
+        assert_eq!(
+            mst3k_search_terms(&wanted),
+            vec![
+                "mst3k really confused look",
+                "@rifftrax really confused look"
+            ]
+        );
+    }
+
+    #[test]
+    fn mst3k_results_must_match_the_mood_not_just_the_show() {
+        // Real Giphy results. "mst3k confused" mostly returns MST3K-pool GIFs
+        // about something else; only a title that mentions the mood qualifies.
+        let wanted = keywords("confused");
+        let from_show = vec![
+            candidate("dance dancing GIF by RiffTrax"),
+            candidate("A Talking Cat What GIF by RiffTrax"),
+            candidate("Mystery Science Theater 3000 What GIF by RiffTrax"),
+        ];
+        assert!(best_candidate(&wanted, from_show, Match::Strict).is_none());
+        let from_channel = vec![
+            candidate("Yor Omg GIF by RiffTrax"),
+            candidate("Sad Oh No GIF by RiffTrax"),
+            candidate("Confused No Way GIF by RiffTrax"),
+        ];
+        let (best, _) = best_candidate(&wanted, from_channel, Match::Strict).unwrap();
+        assert_eq!(best.title, "Confused No Way GIF by RiffTrax");
+    }
+
+    #[tokio::test]
+    async fn mst3k_search_needs_a_mood_to_look_for() {
+        let client = offline_client(&[]);
+        // Only filler words: nothing to match against, and no network call.
+        assert_eq!(client.search_mst3k_gif("the").await.unwrap(), None);
+        assert_eq!(client.search_mst3k_gif("   ").await.unwrap(), None);
     }
 }

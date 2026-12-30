@@ -139,8 +139,9 @@ DUCKDUCKGO_SEARCH_ENABLED = "true"
 
 # Giphy API Configuration (for GIF responses)
 # Get a free API key at https://developers.giphy.com
-# When asked directly, the bot tries each GIF the model suggests, then a text option,
-# then a looser title match, before telling the user it found nothing.
+# When asked directly, the bot tries each GIF the model suggests, then an MST3K or
+# RiffTrax GIF that matches the mood, then a text option, then a looser title match,
+# before telling the user it found nothing.
 # GIPHY_API_KEY = "your_giphy_api_key_here"
 
 # News Feed Configuration

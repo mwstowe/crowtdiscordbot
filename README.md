@@ -423,12 +423,17 @@ the bot directly it works down this list until something is usable:
 
 1. The chosen GIF search, requiring most of its keywords in the title.
 2. Each of the model's other GIF searches, the same way.
-3. A text option from the model, if it offered one.
-4. The chosen GIF search again, then the others, accepting any result whose title shares
-   at least one keyword.
-5. A short "couldn't find a GIF" reply, so a direct request is never left unanswered.
+3. An MST3K-themed GIF. Giphy has no MST3K channel, but a search for `mst3k <mood>` finds
+   the show's GIFs, and `@rifftrax <mood>` searches the official RiffTrax channel (the
+   MST3K cast's spin-off, with the same old-movie footage). The mood is searched
+   alongside each, and a GIF is used only if its title matches the mood, so nothing is
+   posted just for being on theme. The pool is small (a few dozen MST3K GIFs plus about
+   190 from RiffTrax), so many moods have no match.
+4. A text option from the model, if it offered one.
+5. The GIF searches again, accepting any result whose title shares at least one keyword.
+6. A short "couldn't find a GIF" reply, so a direct request is never left unanswered.
 
-Spontaneous interjections stop after step 1: with nothing good to post they stay silent
+Spontaneous interjections stop after step 2: with nothing good to post they stay silent
 rather than guess.
 
 ## Image Generation
