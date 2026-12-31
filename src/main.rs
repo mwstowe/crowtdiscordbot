@@ -49,6 +49,7 @@ mod response_timing;
 mod text_formatting;
 mod trump_insult;
 mod utils;
+mod web_gif_search;
 
 // Helper function to check if a response looks like a prompt
 mod bandname;
@@ -527,7 +528,9 @@ impl Bot {
             last_seen_message: Arc::new(RwLock::new(HashMap::new())),
             processed_messages: Arc::new(RwLock::new(VecDeque::new())),
             quiet_channels: parsed_config.quiet_channels,
-            giphy_client: parsed_config.giphy_api_key.map(giphy::GiphyClient::new),
+            giphy_client: parsed_config.giphy_api_key.map(|key| {
+                giphy::GiphyClient::new(key).with_web_search(parsed_config.gif_web_search)
+            }),
             headline_cache: news_feed::new_cache(),
             news_feeds_config: config.news_feeds,
             posted_news_urls: Arc::new(RwLock::new(config.initial_posted_urls)),

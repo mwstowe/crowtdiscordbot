@@ -145,9 +145,14 @@ CONVERSATION_FOLLOWUPS = "true"
 # Giphy API Configuration (for GIF responses)
 # Get a free API key at https://developers.giphy.com
 # When asked directly, the bot tries each GIF the model suggests, then an MST3K or
-# RiffTrax GIF that matches the mood, then a text option, then a looser title match,
-# before telling the user it found nothing.
+# RiffTrax GIF that matches the mood, then a web search for a GIF, then a text option,
+# then a looser title match, before telling the user it found nothing.
 # GIPHY_API_KEY = "your_giphy_api_key_here"
+
+# Search the web (Bing images, animated GIFs, SafeSearch strict) for a GIF when Giphy
+# has nothing. Unofficial and may stop working; "false" turns it off.
+# Only used when GIPHY_API_KEY is set.
+GIF_WEB_SEARCH = "true"
 
 # News Feed Configuration
 # Comma-separated list of RSS feed URLs for news interjections.

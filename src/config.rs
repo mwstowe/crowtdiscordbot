@@ -73,6 +73,7 @@ pub struct Config {
     // thinking_message removed - only using typing indicator
     pub duckduckgo_search_enabled: Option<String>,
     pub conversation_followups: Option<String>,
+    pub gif_web_search: Option<String>,
     pub db_host: Option<String>,
     pub db_name: Option<String>,
     pub db_user: Option<String>,
@@ -159,6 +160,7 @@ pub struct ParsedConfig {
     pub gateway_bot_ids: Vec<u64>,
     pub duckduckgo_search_enabled: bool,
     pub conversation_followups: bool,
+    pub gif_web_search: bool,
     pub gemini_context_messages: usize,
     pub interjection_mst3k_probability: f64,
     pub interjection_pondering_probability: f64,
@@ -293,6 +295,23 @@ pub fn parse_config(config: &Config) -> ParsedConfig {
             _ => {
                 info!(
                     "Invalid conversation_followups value: {}, defaulting to enabled",
+                    enabled
+                );
+                true
+            }
+        })
+        .unwrap_or(true);
+
+    // Search the web for GIFs when Giphy has nothing (default: on)
+    let gif_web_search = config
+        .gif_web_search
+        .as_ref()
+        .map(|enabled| match enabled.to_lowercase().as_str() {
+            "false" | "0" | "no" | "disabled" | "off" => false,
+            "true" | "1" | "yes" | "enabled" | "on" => true,
+            _ => {
+                info!(
+                    "Invalid gif_web_search value: {}, defaulting to enabled",
                     enabled
                 );
                 true
@@ -476,6 +495,7 @@ pub fn parse_config(config: &Config) -> ParsedConfig {
         gateway_bot_ids,
         duckduckgo_search_enabled,
         conversation_followups,
+        gif_web_search,
         gemini_context_messages,
         interjection_mst3k_probability,
         interjection_pondering_probability,

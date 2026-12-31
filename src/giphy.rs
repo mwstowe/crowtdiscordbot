@@ -1,3 +1,4 @@
+use crate::web_gif_search;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -6,6 +7,10 @@ use tracing::{error, info};
 /// Results requested per search. We pick the best-matching one rather than
 /// trusting Giphy's top hit, which is often unrelated for specific queries.
 const RESULTS_PER_SEARCH: usize = 5;
+
+/// Web candidates actually fetched and checked per request. Each check is a
+/// network round trip, and most results are fine.
+const MAX_WEB_CHECKS: usize = 6;
 
 /// The MST3K pool is small and searched by show or channel name plus a mood, so
 /// look at more results per search before judging them.
@@ -32,6 +37,10 @@ struct GifCandidate {
 pub struct GiphyClient {
     api_key: String,
     http_client: reqwest::Client,
+    /// Checks candidate GIFs from the web before they are posted.
+    checking_client: reqwest::Client,
+    /// Whether general web search may be used as a source (see [`web_gif_search`]).
+    web_search: bool,
     /// query (lowercased) -> resolved URL, or None for "no relevant GIF"
     memo: Mutex<HashMap<String, Option<String>>>,
 }
@@ -45,8 +54,16 @@ impl GiphyClient {
         Self {
             api_key,
             http_client,
+            checking_client: web_gif_search::checking_client(),
+            web_search: false,
             memo: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Allow general web search for GIFs as a last-resort source.
+    pub fn with_web_search(mut self, enabled: bool) -> Self {
+        self.web_search = enabled;
+        self
     }
 
     /// Search Giphy for a GIF that actually matches the query.
@@ -92,6 +109,70 @@ impl GiphyClient {
             MST3K_RESULTS_PER_SEARCH,
         )
         .await
+    }
+
+    /// Search the web for a GIF matching `query`, as a last resort.
+    ///
+    /// Candidates must match the query's keywords in their page title or file
+    /// name, as Giphy results must, and are then fetched, best first, until one
+    /// proves to be a real GIF of postable size on a public host. `Ok(None)`
+    /// when web search is off or nothing qualifies; a failed search is never
+    /// remembered, so a blocked or broken search engine is retried next time.
+    pub async fn search_web_gif(&self, query: &str) -> Result<Option<String>> {
+        if !self.web_search {
+            return Ok(None);
+        }
+        let wanted = keywords(query);
+        if wanted.is_empty() {
+            return Ok(None);
+        }
+        let key = memo_key(query, Pool::Web);
+        if let Some(cached) = self.memo_get(&key) {
+            return Ok(cached);
+        }
+
+        let mut checked = 0;
+        let mut had_error = false;
+        for term in Self::search_terms(query) {
+            info!("Searching the web for a GIF: {}", term);
+            let results = match web_gif_search::search(&self.http_client, &term).await {
+                Ok(results) => results,
+                Err(e) => {
+                    had_error = true;
+                    error!("Web GIF search error for '{}': {:?}", term, e);
+                    continue;
+                }
+            };
+            let candidates = results.into_iter().map(web_candidate).collect();
+            for (candidate, matched) in rank_candidates(&wanted, candidates, Match::Strict) {
+                if checked >= MAX_WEB_CHECKS {
+                    break;
+                }
+                checked += 1;
+                if web_gif_search::is_usable_gif(&self.checking_client, &candidate.url).await {
+                    info!(
+                        "Found web GIF for '{}' (matched {}/{} keywords, title: {:?}): {}",
+                        term,
+                        matched,
+                        wanted.len(),
+                        candidate.title,
+                        candidate.url
+                    );
+                    self.memo_put(key, Some(candidate.url.clone()));
+                    return Ok(Some(candidate.url));
+                }
+                info!("Web GIF candidate not usable: {}", candidate.url);
+            }
+            if checked >= MAX_WEB_CHECKS {
+                break;
+            }
+        }
+
+        info!("No usable web GIF found for '{}'", query);
+        if !had_error {
+            self.memo_put(key, None);
+        }
+        Ok(None)
     }
 
     /// Try each search term in turn and return the first relevant GIF.
@@ -269,6 +350,7 @@ impl GiphyClient {
         let found = match pool {
             Pool::Regular(mode) => self.search_gif_matching(&search_term, mode).await,
             Pool::Mst3k => self.search_mst3k_gif(&search_term).await,
+            Pool::Web => self.search_web_gif(&search_term).await,
         };
         match found {
             Ok(Some(url)) if text.is_empty() => {
@@ -300,18 +382,19 @@ impl GiphyClient {
     /// 1. the chosen GIF search, requiring most keywords in the GIF's title;
     /// 2. each of the model's other GIF searches, the same way;
     /// 3. an MST3K or RiffTrax GIF whose title matches one of those searches;
-    /// 4. a plain-text option from the model;
-    /// 5. if `relaxed`, the GIF searches again accepting any one-keyword title match.
+    /// 4. a GIF found by searching the web (if enabled), judged the same way;
+    /// 5. a plain-text option from the model;
+    /// 6. the GIF searches again, accepting any one-keyword title match.
     ///
-    /// Steps 3 and 5 are for requests addressed to the bot, where something beats
-    /// nothing; spontaneous interjections stop after step 2 and stay silent
-    /// rather than guess. A response that doesn't ask for a GIF is returned as
-    /// [`GifReply::Text`].
+    /// Steps 3, 4 and 6 are for requests `direct`ly addressed to the bot, where
+    /// something beats nothing; spontaneous interjections stop after step 2 and
+    /// stay silent rather than guess. A response that doesn't ask for a GIF is
+    /// returned as [`GifReply::Text`].
     pub async fn resolve_reply(
         &self,
         selected: &str,
         alternatives: &[String],
-        relaxed: bool,
+        direct: bool,
     ) -> GifReply {
         if !selected.contains("GIF:") {
             return GifReply::Text(selected.to_string());
@@ -333,10 +416,12 @@ impl GiphyClient {
                 return reply;
             }
         }
-        if relaxed {
-            for option in &options {
-                if let Some(reply) = self.resolve_option(option, Pool::Mst3k).await {
-                    return reply;
+        if direct {
+            for pool in [Pool::Mst3k, Pool::Web] {
+                for option in &options {
+                    if let Some(reply) = self.resolve_option(option, pool).await {
+                        return reply;
+                    }
                 }
             }
         }
@@ -347,7 +432,7 @@ impl GiphyClient {
             info!("No relevant GIF for any option; using a text alternative instead");
             return GifReply::Text(text.clone());
         }
-        if relaxed {
+        if direct {
             for option in &options {
                 if let Some(reply) = self
                     .resolve_option(option, Pool::Regular(Match::Relaxed))
@@ -386,6 +471,8 @@ enum Pool {
     Regular(Match),
     /// MST3K and RiffTrax GIFs only (see [`GiphyClient::search_mst3k_gif`]).
     Mst3k,
+    /// General web search (see [`GiphyClient::search_web_gif`]).
+    Web,
 }
 
 /// Memo key for a query. Strict regular lookups use the bare lowercased query.
@@ -395,6 +482,7 @@ fn memo_key(query: &str, pool: Pool) -> String {
         Pool::Regular(Match::Strict) => key,
         Pool::Regular(Match::Relaxed) => format!("relaxed: {key}"),
         Pool::Mst3k => format!("mst3k: {key}"),
+        Pool::Web => format!("web: {key}"),
     }
 }
 
@@ -486,27 +574,53 @@ fn score(keyword_stems: &[String], candidate: &GifCandidate) -> usize {
     keyword_stems.iter().filter(|k| words.contains(*k)).count()
 }
 
-/// The most relevant candidate (ties go to Giphy's own ranking), or None if
-/// none matches enough of the query's keywords.
+/// Every candidate that matches enough of the query's keywords, most relevant
+/// first (ties keep the search engine's own order).
+fn rank_candidates(
+    wanted: &[String],
+    candidates: Vec<GifCandidate>,
+    mode: Match,
+) -> Vec<(GifCandidate, usize)> {
+    let needed = required_matches(wanted.len(), mode);
+    let wanted_stems: Vec<String> = wanted.iter().map(|w| stem(w)).collect();
+
+    let mut ranked: Vec<(GifCandidate, usize)> = candidates
+        .into_iter()
+        .map(|candidate| {
+            let matched = score(&wanted_stems, &candidate);
+            (candidate, matched)
+        })
+        .filter(|(_, matched)| *matched >= needed)
+        .collect();
+    ranked.sort_by_key(|(_, matched)| std::cmp::Reverse(*matched)); // stable: ties keep search order
+    ranked
+}
+
+/// The most relevant candidate (ties go to the search engine's own ranking), or
+/// None if none matches enough of the query's keywords.
 fn best_candidate(
     wanted: &[String],
     candidates: Vec<GifCandidate>,
     mode: Match,
 ) -> Option<(GifCandidate, usize)> {
-    let needed = required_matches(wanted.len(), mode);
-    let wanted_stems: Vec<String> = wanted.iter().map(|w| stem(w)).collect();
+    rank_candidates(wanted, candidates, mode).into_iter().next()
+}
 
-    let mut best: Option<(GifCandidate, usize)> = None;
-    for candidate in candidates {
-        let matched = score(&wanted_stems, &candidate);
-        if matched < needed {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(_, b)| matched > *b) {
-            best = Some((candidate, matched));
-        }
+/// A web result as a candidate. Its title is the page's, so the file name in
+/// the URL ("facepalm-annoyed.gif") also counts as evidence of what it shows.
+fn web_candidate(gif: web_gif_search::WebGif) -> GifCandidate {
+    let slug = url::Url::parse(&gif.url)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut segments| segments.next_back().map(str::to_string))
+        })
+        .unwrap_or_default();
+    GifCandidate {
+        url: gif.url,
+        title: gif.title,
+        slug,
     }
-    best
 }
 
 /// Pull candidates out of a Giphy search response. Prefers the downsized
@@ -953,5 +1067,153 @@ mod tests {
         // Only filler words: nothing to match against, and no network call.
         assert_eq!(client.search_mst3k_gif("the").await.unwrap(), None);
         assert_eq!(client.search_mst3k_gif("   ").await.unwrap(), None);
+    }
+
+    /// Like `offline_client`, with general web search enabled.
+    fn offline_web_client(known: &[(&str, Pool, Option<&str>)]) -> GiphyClient {
+        offline_client(known).with_web_search(true)
+    }
+
+    #[tokio::test]
+    async fn web_search_is_used_after_the_mst3k_pool_and_before_text() {
+        let client = offline_web_client(&[
+            ("jack sparrow can go like this", STRICT, None),
+            ("jack sparrow can go like this", Pool::Mst3k, None),
+            ("jack sparrow can go like this", Pool::Web, Some(URL_B)),
+        ]);
+        let options = vec![
+            "GIF: jack sparrow can go like this".to_string(),
+            "A text reply".to_string(),
+        ];
+        let reply = client
+            .resolve_reply("GIF: jack sparrow can go like this", &options, true)
+            .await;
+        assert_eq!(reply, GifReply::Gif(URL_B.into()));
+    }
+
+    #[tokio::test]
+    async fn the_mst3k_pool_and_regular_search_both_beat_the_web() {
+        // Neither lookup of the web is seeded, so consulting it would hit the network.
+        let client = offline_web_client(&[
+            ("confused", STRICT, None),
+            ("confused", Pool::Mst3k, Some(URL_A)),
+        ]);
+        assert_eq!(
+            client.resolve_reply("GIF: confused", &[], true).await,
+            GifReply::Gif(URL_A.into())
+        );
+        let client = offline_web_client(&[("facepalm", STRICT, Some(URL_B))]);
+        assert_eq!(
+            client.resolve_reply("GIF: facepalm", &[], true).await,
+            GifReply::Gif(URL_B.into())
+        );
+    }
+
+    #[tokio::test]
+    async fn spontaneous_replies_never_search_the_web() {
+        let client = offline_web_client(&[
+            ("obscure scene", STRICT, None),
+            ("obscure scene", Pool::Web, Some(URL_A)),
+        ]);
+        let options = vec!["GIF: obscure scene".to_string(), "A text reply".to_string()];
+        let reply = client
+            .resolve_reply("GIF: obscure scene", &options, false)
+            .await;
+        assert_eq!(reply, GifReply::Text("A text reply".into()));
+        let reply = client.resolve_reply("GIF: obscure scene", &[], false).await;
+        assert_eq!(reply, GifReply::Nothing);
+    }
+
+    #[tokio::test]
+    async fn the_web_is_tried_for_each_option_before_giving_up_on_gifs() {
+        let client = offline_web_client(&[
+            ("first idea", STRICT, None),
+            ("first idea", Pool::Mst3k, None),
+            ("first idea", Pool::Web, None),
+            ("second idea", STRICT, None),
+            ("second idea", Pool::Mst3k, None),
+            ("second idea", Pool::Web, Some(URL_B)),
+        ]);
+        let options = vec![
+            "GIF: first idea".to_string(),
+            "GIF: second idea".to_string(),
+        ];
+        let reply = client
+            .resolve_reply("GIF: first idea", &options, true)
+            .await;
+        assert_eq!(reply, GifReply::Gif(URL_B.into()));
+    }
+
+    #[tokio::test]
+    async fn web_search_is_off_unless_enabled() {
+        // The regular and MST3K lookups are seeded as misses; the web has no entry
+        // and there is no network, so a disabled web search must answer at once.
+        let off = offline_client(&[("facepalm", STRICT, None), ("facepalm", Pool::Mst3k, None)]);
+        assert_eq!(off.search_web_gif("never searched").await.unwrap(), None);
+        let reply = off
+            .resolve_reply("GIF: facepalm", &["A text reply".to_string()], true)
+            .await;
+        assert_eq!(reply, GifReply::Text("A text reply".into()));
+        // Enabled but with nothing to look for: still no request.
+        let on = offline_web_client(&[]);
+        assert_eq!(on.search_web_gif("the").await.unwrap(), None);
+    }
+
+    #[test]
+    fn candidates_are_ranked_best_first_keeping_search_order_on_ties() {
+        let wanted = keywords("jack sparrow running");
+        let ranked = rank_candidates(
+            &wanted,
+            vec![
+                candidate("Pirates GIF"),
+                candidate("Jack Sparrow GIF"),
+                candidate("Jack Sparrow Running GIF"),
+                candidate("Captain Jack Sparrow Fan GIF"),
+            ],
+            Match::Strict,
+        );
+        assert_eq!(
+            ranked
+                .iter()
+                .map(|(c, m)| (c.title.as_str(), *m))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Jack Sparrow Running GIF", 3),
+                ("Jack Sparrow GIF", 2),
+                ("Captain Jack Sparrow Fan GIF", 2),
+            ]
+        );
+        assert!(best_candidate(&wanted, vec![candidate("Cat GIF")], Match::Strict).is_none());
+    }
+
+    #[test]
+    fn a_web_results_file_name_counts_as_evidence_of_what_it_shows() {
+        let gif = web_gif_search::WebGif {
+            url: "https://media.tenor.com/y1x/jack-sparrow-i-can-go-like-this.gif?width=498".into(),
+            title: "Funny Pirate".into(),
+        };
+        let c = web_candidate(gif);
+        assert_eq!(c.slug, "jack-sparrow-i-can-go-like-this.gif");
+        let wanted = keywords("jack sparrow can go like this");
+        assert!(best_candidate(&wanted, vec![c], Match::Strict).is_some());
+
+        let bare = web_candidate(web_gif_search::WebGif {
+            url: "https://media.example.com/dir/".into(),
+            title: "T".into(),
+        });
+        assert_eq!(bare.slug, "");
+    }
+
+    #[test]
+    fn web_lookups_are_remembered_separately_from_giphy_ones() {
+        assert_eq!(memo_key(" Facepalm ", Pool::Web), "web: facepalm");
+        assert_ne!(
+            memo_key("facepalm", Pool::Web),
+            memo_key("facepalm", STRICT)
+        );
+        assert_ne!(
+            memo_key("facepalm", Pool::Web),
+            memo_key("facepalm", Pool::Mst3k)
+        );
     }
 }

@@ -440,9 +440,20 @@ the bot directly it works down this list until something is usable:
    alongside each, and a GIF is used only if its title matches the mood, so nothing is
    posted just for being on theme. The pool is small (a few dozen MST3K GIFs plus about
    190 from RiffTrax), so many moods have no match.
-4. A text option from the model, if it offered one.
-5. The GIF searches again, accepting any result whose title shares at least one keyword.
-6. A short "couldn't find a GIF" reply, so a direct request is never left unanswered.
+4. **A web search for GIFs**, for specific things Giphy lacks (a movie quote, a particular
+   scene, a meme). The bot reads Bing's public image results with its animated-GIF filter
+   and SafeSearch set to strict (Microsoft retired the official Bing Image Search API and
+   Google closed its Custom Search API to new customers, so there is no sanctioned
+   alternative that needs no account). Results are judged the same way as Giphy's, by the
+   page title and file name. The best ones are then fetched and used only if the file
+   really is a GIF (its first bytes say so), is under 8 MB, and sits on a public web
+   address; hosts that block hotlinking or serve a web page instead are skipped, and the
+   bot never fetches IP addresses, `localhost` or internal-looking names. This is an
+   unofficial source and may break or be blocked without notice. When it fails the bot
+   simply moves to the next step. Turn it off with `GIF_WEB_SEARCH = "false"`.
+5. A text option from the model, if it offered one.
+6. The GIF searches again, accepting any result whose title shares at least one keyword.
+7. A short "couldn't find a GIF" reply, so a direct request is never left unanswered.
 
 Spontaneous interjections stop after step 2: with nothing good to post they stay silent
 rather than guess.
