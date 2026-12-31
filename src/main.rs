@@ -20,6 +20,7 @@ mod buzz;
 mod caption_match;
 mod clip_selection;
 mod config;
+mod conversation;
 mod crime_fighting;
 mod database;
 mod db_utils;
@@ -195,6 +196,9 @@ struct Bot {
     band_genre_generator: bandname::BandGenreGenerator,
     gateway_bot_ids: Vec<u64>,
     duckduckgo_search_enabled: bool,
+    /// Answer replies to the bot that don't use its name (see conversation.rs).
+    conversation_followups: bool,
+    conversations: conversation::ConversationTracker,
     gemini_interjection_prompt: Option<String>,
     imagine_channels: Vec<String>,
     pollinations_api_key: Option<String>,
@@ -498,6 +502,8 @@ impl Bot {
             band_genre_generator,
             gateway_bot_ids: parsed_config.gateway_bot_ids,
             duckduckgo_search_enabled: parsed_config.duckduckgo_search_enabled,
+            conversation_followups: parsed_config.conversation_followups,
+            conversations: conversation::ConversationTracker::default(),
             gemini_interjection_prompt: config.gemini_interjection_prompt,
             imagine_channels: parsed_config.imagine_channels,
             pollinations_api_key: config.pollinations_api_key,
@@ -1356,6 +1362,88 @@ fn keep_typing(
 }
 
 impl Bot {
+    /// A stable identity for whoever wrote a message (IRC users share their
+    /// gateway bot's Discord ID, so they are told apart by name).
+    fn speaker_key(&self, msg: &Message) -> String {
+        let gateway = if msg.author.bot {
+            display_name::extract_gateway_username(msg)
+        } else {
+            None
+        };
+        conversation::speaker_key(gateway.as_deref(), msg.author.id.get())
+    }
+
+    /// Is this message addressed to the bot without using its name: a Discord
+    /// reply to one of its own messages, or an obvious answer to what it just
+    /// said? Errs toward "no": see conversation.rs for the rules.
+    async fn is_continuing_conversation(&self, ctx: &Context, msg: &Message) -> bool {
+        if !self.conversation_followups {
+            return false;
+        }
+
+        // A Discord reply to one of our own messages is addressed to us.
+        if let Some(replied_to) = &msg.referenced_message {
+            if replied_to.author.id == self.get_bot_user_id(ctx).await {
+                info!("Bot addressed: Discord reply to one of its own messages");
+                return true;
+            }
+        }
+
+        if let Some(known) = self.conversations.verdict(msg.id) {
+            return known;
+        }
+        if !self.conversations.is_candidate(msg.id) || !conversation::worth_judging(&msg.content) {
+            return false;
+        }
+        let (Some(gemini_client), Some(db)) = (&self.gemini_client, &self.message_db) else {
+            return false;
+        };
+
+        let mut lines: Vec<conversation::ContextLine> =
+            db_utils::get_recent_messages_with_reply_context(
+                db.clone(),
+                10,
+                Some(msg.channel_id.to_string().as_str()),
+            )
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .rev() // oldest first
+            .map(|(author, display_name, _pronouns, text, _reply)| {
+                let is_bot = media_utils::is_bot_author(&author, &self.bot_name)
+                    || media_utils::is_bot_author(&display_name, &self.bot_name);
+                conversation::ContextLine {
+                    speaker: display_name,
+                    is_bot,
+                    text,
+                }
+            })
+            .collect();
+        // The newest row is the message being judged; it is passed separately.
+        if lines
+            .last()
+            .is_some_and(|l| !l.is_bot && l.text.starts_with(msg.content.trim()))
+        {
+            lines.pop();
+        }
+        let lines = conversation::trim_context(lines, 6);
+        if !lines.iter().any(|l| l.is_bot) {
+            return false; // nothing of ours to be replying to
+        }
+
+        let speaker = clean_display_name(&get_best_display_name(ctx, msg).await);
+        let verdict = conversation::judge_followup(
+            gemini_client,
+            &self.bot_name,
+            &speaker,
+            &lines,
+            msg.content.trim(),
+        )
+        .await;
+        self.conversations.record_verdict(msg.id, verdict);
+        verdict
+    }
+
     // Function to check if the bot is being addressed
     fn is_bot_addressed(&self, content: &str) -> bool {
         let bot_name = &self.bot_name.to_lowercase();
@@ -1479,6 +1567,11 @@ impl Bot {
 
         // Check for commands (messages starting with !)
         if msg.content.starts_with('!') {
+            return true;
+        }
+
+        // Answering something the bot just said counts as addressing it
+        if self.is_continuing_conversation(ctx, msg).await {
             return true;
         }
 
@@ -1964,8 +2057,13 @@ impl Bot {
             return Ok(());
         }
 
-        // Check if the bot is being addressed using our new function
-        if self.is_bot_addressed(&msg.content) {
+        // Check if the bot is being addressed, by name or by answering it
+        if self.is_bot_addressed(&msg.content) || self.is_continuing_conversation(ctx, msg).await {
+            self.conversations.note_addressed(
+                msg.channel_id,
+                &self.speaker_key(msg),
+                Instant::now(),
+            );
             // Use the full message content including the bot's name
             let content = msg.content.trim().to_string();
             let content_lower = content.to_lowercase();
@@ -2823,6 +2921,11 @@ Keep it extremely brief and natural, as if you're just briefly pondering the con
         // Check for direct mentions of the bot
         let current_user_id = self.get_bot_user_id(ctx).await;
         if msg.mentions_user_id(current_user_id) {
+            self.conversations.note_addressed(
+                msg.channel_id,
+                &self.speaker_key(msg),
+                Instant::now(),
+            );
             // Extract the message content without the mention
             let content = msg
                 .content
@@ -3150,6 +3253,8 @@ impl EventHandler for Bot {
                 );
                 // We still want to store our own messages in the database for context,
                 // but we don't need to process them further
+                self.conversations
+                    .note_bot_message(msg.channel_id, Instant::now());
                 return;
             }
 
@@ -3182,6 +3287,15 @@ impl EventHandler for Bot {
         if !self.followed_channels.contains(&msg.channel_id) {
             return;
         }
+
+        // Remember who spoke last, so a reply to the bot that doesn't use its
+        // name can be recognised (see conversation.rs).
+        self.conversations.note_human_message(
+            msg.channel_id,
+            msg.id,
+            &self.speaker_key(&msg),
+            Instant::now(),
+        );
 
         // Check if we should respond in quiet channels (for special responses like "whoa")
         if !self.should_respond_in_quiet_channel(&ctx, &msg).await {

@@ -72,6 +72,7 @@ pub struct Config {
     pub interjection_channel_ids: Option<String>,
     // thinking_message removed - only using typing indicator
     pub duckduckgo_search_enabled: Option<String>,
+    pub conversation_followups: Option<String>,
     pub db_host: Option<String>,
     pub db_name: Option<String>,
     pub db_user: Option<String>,
@@ -157,6 +158,7 @@ pub struct ParsedConfig {
     pub gemini_image_rate_limit_day: u32,
     pub gateway_bot_ids: Vec<u64>,
     pub duckduckgo_search_enabled: bool,
+    pub conversation_followups: bool,
     pub gemini_context_messages: usize,
     pub interjection_mst3k_probability: f64,
     pub interjection_pondering_probability: f64,
@@ -280,6 +282,23 @@ pub fn parse_config(config: &Config) -> ParsedConfig {
             }
         })
         .unwrap_or(true); // Default to enabled for backward compatibility
+
+    // Answer replies to the bot that don't use its name (default: on)
+    let conversation_followups = config
+        .conversation_followups
+        .as_ref()
+        .map(|enabled| match enabled.to_lowercase().as_str() {
+            "false" | "0" | "no" | "disabled" | "off" => false,
+            "true" | "1" | "yes" | "enabled" | "on" => true,
+            _ => {
+                info!(
+                    "Invalid conversation_followups value: {}, defaulting to enabled",
+                    enabled
+                );
+                true
+            }
+        })
+        .unwrap_or(true);
 
     // Parse number of context messages to include in Gemini API calls
     let gemini_context_messages = config
@@ -456,6 +475,7 @@ pub fn parse_config(config: &Config) -> ParsedConfig {
         gemini_image_rate_limit_day,
         gateway_bot_ids,
         duckduckgo_search_enabled,
+        conversation_followups,
         gemini_context_messages,
         interjection_mst3k_probability,
         interjection_pondering_probability,

@@ -119,6 +119,11 @@ FILL_SILENCE_MAX_HOURS = "12"   # Reach 100% probability after this many hours o
 # DuckDuckGo Search Configuration
 DUCKDUCKGO_SEARCH_ENABLED = "true"
 
+# Answer a reply to the bot that doesn't use its name (a Discord reply to its message,
+# or an obvious answer to something it just said to that person). "false" limits the
+# bot to its name and @mentions.
+CONVERSATION_FOLLOWUPS = "true"
+
 # MySQL Database Configuration (for quote functionality)
 # DB_HOST = "localhost"
 # DB_NAME = "your_database_name"

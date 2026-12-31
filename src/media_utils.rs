@@ -266,7 +266,7 @@ impl MediaContextPolicy {
 
 /// True if a context-line author is the bot itself. Context lines label the
 /// bot as "Crow", "Crow (you)" or "Crow (you) [command response]".
-fn is_bot_author(author: &str, bot_name: &str) -> bool {
+pub(crate) fn is_bot_author(author: &str, bot_name: &str) -> bool {
     let bot = bot_name.trim().to_lowercase();
     if bot.is_empty() {
         return false;

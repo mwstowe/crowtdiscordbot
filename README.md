@@ -121,6 +121,17 @@ The bot includes conversation context when making API calls to Gemini. This mean
 
 This feature makes the bot feel more natural in conversations and helps it remember what was previously discussed.
 
+### Replies Without Its Name
+
+Nobody wants to type "Crow" every turn, so the bot also answers when someone is clearly replying to it:
+
+- **A Discord reply to one of the bot's messages** is always treated as addressed to it.
+- **A follow-up in the channel** is answered only when it passes both of these checks. The bias is toward silence.
+  1. *A simple gate.* The bot spoke last in the channel, within the last 90 seconds, in answer to this same person, and nobody else has spoken since. IRC users arriving through a gateway bot are told apart by name.
+  2. *A strict judgment by the model.* It is shown the recent conversation and must say the message is plainly directed at the bot: a direct answer to its question, a rebuttal or reaction aimed at what it said ("I already told you, dingus"), or an obvious follow-up question. General chatter, remarks to or about someone else, a change of subject, and bare reactions that invite no answer ("lol", "thanks") are not answered. If the model is unavailable, times out, or is unsure, the bot stays quiet.
+
+If someone else speaks, the bot talks on its own initiative, or a minute and a half passes, the next message must use the bot's name again. Quiet channels follow the same rules. Set `CONVERSATION_FOLLOWUPS = "false"` to turn all of this off (the bot then answers only to its name and @mentions).
+
 ### Customizing Prompts and Models
 
 The prompt sent to Gemini can be customized by setting the `GEMINI_PROMPT_WRAPPER` in your `CrowConfig.toml` file. The wrapper should include placeholders:
