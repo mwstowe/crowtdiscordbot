@@ -809,16 +809,9 @@ impl GeminiClient {
                 }
             }
 
-            // Extract the generated text
-            if let Some(text) = response_json
-                .get("candidates")
-                .and_then(|c| c.get(0))
-                .and_then(|c| c.get("content"))
-                .and_then(|c| c.get("parts"))
-                .and_then(|p| p.get(0))
-                .and_then(|p| p.get("text"))
-                .and_then(|t| t.as_str())
-            {
+            // Extract the generated text (all of it: a reply can arrive in several parts)
+            if let Some(text) = response_text(&response_json) {
+                let text = text.as_str();
                 // Log the response if enabled
                 if self.log_prompts {
                     info!("Gemini API Response Text: {}", text);
@@ -1080,11 +1073,8 @@ impl GeminiClient {
             }
 
             // Extract text from response
-            if let Some(text) = response_json
-                .pointer("/candidates/0/content/parts/0/text")
-                .and_then(|t| t.as_str())
-            {
-                return Ok(crate::text_formatting::fix_sentence_spacing(text));
+            if let Some(text) = response_text(&response_json) {
+                return Ok(crate::text_formatting::fix_sentence_spacing(&text));
             } else {
                 return Err(anyhow::anyhow!(
                     "Failed to extract text from multimodal response"
@@ -1108,6 +1098,35 @@ fn structured_request_body(prompt: &str, schema: serde_json::Value) -> serde_jso
     })
 }
 
+/// The text of a generateContent response: the first candidate's text parts,
+/// joined in order.
+///
+/// The API may return one reply split across several parts, cut at arbitrary
+/// points and even mid-word (`"P"` then `"igeon-Powered Hard Drive..."`), so
+/// reading only the first part silently drops the rest. Thought parts
+/// (reasoning summaries) are not part of the reply and are skipped. `None` if
+/// there is no text part at all.
+pub(crate) fn response_text(response: &serde_json::Value) -> Option<String> {
+    let parts = response
+        .pointer("/candidates/0/content/parts")?
+        .as_array()?;
+    let mut text = String::new();
+    let mut text_parts = 0;
+    for part in parts {
+        if part.get("thought").and_then(|t| t.as_bool()) == Some(true) {
+            continue;
+        }
+        if let Some(piece) = part.get("text").and_then(|t| t.as_str()) {
+            text.push_str(piece);
+            text_parts += 1;
+        }
+    }
+    if text_parts > 1 {
+        info!("Gemini response arrived in {text_parts} text parts; joined them");
+    }
+    (text_parts > 0).then_some(text)
+}
+
 /// Pull the JSON answer out of a structured generateContent response.
 /// Text parts are joined (thought parts skipped) and parsed as JSON.
 fn parse_structured_response(
@@ -1125,18 +1144,7 @@ fn parse_structured_response(
         ));
     }
 
-    let text: String = body
-        .pointer("/candidates/0/content/parts")
-        .and_then(|p| p.as_array())
-        .map(|parts| {
-            parts
-                .iter()
-                .filter(|p| p.get("thought").and_then(|t| t.as_bool()) != Some(true))
-                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                .collect::<Vec<_>>()
-                .join("")
-        })
-        .unwrap_or_default();
+    let text = response_text(body).unwrap_or_default();
     if text.is_empty() {
         return Err(anyhow::anyhow!("Gemini structured response had no text"));
     }
@@ -1298,5 +1306,78 @@ mod tests {
             "candidates": [{ "content": { "parts": [{ "text": "pass" }] } }]
         });
         assert!(parse_structured_response(true, &not_json).is_err());
+    }
+
+    fn response_with_parts(parts: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "candidates": [{
+            "content": { "parts": parts, "role": "model" },
+            "finishReason": "STOP"
+        }]})
+    }
+
+    #[test]
+    fn a_reply_split_across_parts_is_joined_not_truncated() {
+        // Real responses from the logs: the API cut the text into two parts, once
+        // mid-word. Reading only the first part posted "P" and "Finding".
+        let news = response_with_parts(serde_json::json!([
+            { "text": "P" },
+            { "text": "igeon-Powered Hard Drive Sneakernet Outperforms Local Fiber Internet: https://example.com/a" }
+        ]));
+        assert_eq!(
+            response_text(&news).unwrap(),
+            "Pigeon-Powered Hard Drive Sneakernet Outperforms Local Fiber Internet: https://example.com/a"
+        );
+        let quip = response_with_parts(serde_json::json!([
+            { "text": "Finding" },
+            { "text": " out about new seasons years late is just time travel for lazy people." }
+        ]));
+        assert_eq!(
+            response_text(&quip).unwrap(),
+            "Finding out about new seasons years late is just time travel for lazy people."
+        );
+    }
+
+    #[test]
+    fn many_parts_are_joined_in_order_without_separators() {
+        let r = response_with_parts(serde_json::json!([
+            { "text": "Smart To" }, { "text": "aster Hacks " }, { "text": "Wi-Fi" }
+        ]));
+        assert_eq!(response_text(&r).unwrap(), "Smart Toaster Hacks Wi-Fi");
+    }
+
+    #[test]
+    fn a_single_part_and_edge_cases_still_work() {
+        let one = response_with_parts(serde_json::json!([{ "text": "pass" }]));
+        assert_eq!(response_text(&one).unwrap(), "pass");
+        // Non-text parts (e.g. a function call) and thought summaries aren't reply text.
+        let mixed = response_with_parts(serde_json::json!([
+            { "text": "thinking about it", "thought": true },
+            { "functionCall": { "name": "x", "args": {} } },
+            { "text": "The answer." }
+        ]));
+        assert_eq!(response_text(&mixed).unwrap(), "The answer.");
+        // An empty text part is still a (blank) reply; no text part at all is not.
+        assert_eq!(
+            response_text(&response_with_parts(serde_json::json!([{ "text": "" }]))).unwrap(),
+            ""
+        );
+        assert!(response_text(&response_with_parts(serde_json::json!([]))).is_none());
+        assert!(response_text(&response_with_parts(
+            serde_json::json!([{ "thought": true, "text": "t" }])
+        ))
+        .is_none());
+        assert!(response_text(&serde_json::json!({ "candidates": [] })).is_none());
+        assert!(response_text(&serde_json::json!({ "promptFeedback": {} })).is_none());
+    }
+
+    #[test]
+    fn structured_responses_split_across_parts_still_parse() {
+        let r = response_with_parts(serde_json::json!([
+            { "text": "{\"matc" }, { "text": "h\": true}" }
+        ]));
+        assert_eq!(
+            parse_structured_response(true, &r).unwrap(),
+            serde_json::json!({ "match": true })
+        );
     }
 }
